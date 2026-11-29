@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=61.0,<83"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "intellect-toolkit"
+version = "0.1.0"
+description = "Intellect 工具层：工具注册表、MCP 工具服务、配置与安全基础件，可在无主程序环境中独立运行"
+readme = "README.md"
+requires-python = ">=3.12, <3.14"
+authors = [{ name = "ONTOWEB" }]
+license = { text = "MIT" }
+# 依赖策略：全部带上限（`>=floor,<next_major`），与主仓 pyproject 的精确 pin
+# 对齐下限。可选后端（firecrawl / exa / tavily / mcp / fal / TTS 等）不进
+# 基础依赖，由 tools/lazy_deps.py 在首次使用时安装。
+dependencies = [
+  "httpx[socks]>=0.28.1,<1",
+  "requests>=2.33.0,<3",
+  "pyyaml>=6.0.3,<7",
+  "psutil>=7.2.2,<8",
+  "websockets>=15.0.1,<16",
+  "croniter>=6.0.0,<7",
+  "python-dotenv>=1.2.2,<2",
+]
+
+[project.scripts]
+intellect-tool-server = "python_tool_server.server:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0,<9", "pytest-timeout>=2.3,<3"]
+
+[tool.setuptools]
+# 独立工程：包根就是仓库根，不再指向上级目录（主仓布局遗留的
+# `package-dir = { "" = ".." }` 已删除）。
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = [
+  "intellect_toolkit",
+  "intellect_toolkit.*",
+  "tools",
+  "tools.*",
+  "python_tool_server",
+  "python_tool_server.*",
+  # 随包分发的 provider 插件实现（其余插件仍由主程序提供）
+  "plugins",
+  "plugins.web",
+  "plugins.web.brave_free",
+  "plugins.web.ddgs",
+  "plugins.web.exa",
+  "plugins.web.firecrawl",
+  "plugins.web.parallel",
+  "plugins.web.searxng",
+  "plugins.web.tavily",
+  "plugins.web.xai",
+  "plugins.browser",
+  "plugins.browser.browser_use",
+  "plugins.browser.browserbase",
+  "plugins.browser.firecrawl",
+]
+
+[tool.setuptools.package-data]
+# 插件发现读 plugin.yaml；wheel 不声明 glob 的话只带代码不带清单。
+"*" = ["plugin.yaml", "plugin.yml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 120
