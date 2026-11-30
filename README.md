@@ -9,14 +9,14 @@ web / browser provider 插件。它可以脱离主程序单独安装与运行，
 |---|---|
 | 提供 | `tools/`（工具实现与注册表）、`python_tool_server/`（MCP stdio 服务）、`intellect_toolkit/`（配置、cron、插件最小宿主等基础件）、`plugins/web/*`、`plugins/browser/*` |
 | 不提供 | Agent 循环、provider registry、OAuth 凭据刷新、HTTP/SSE 网关、DB schema、memory、TUI/WebUI |
-| 与主仓关系 | 主仓 `intellect-team` 以 `intellect-toolkit>=0.1.0,<0.2` 依赖本工程；两个 wheel 必须同装（D-TK5=A） |
-| 发布形态 | 独立仓库、独立 wheel、独立版本号；主仓不再携带上述源码副本 |
+| 与主仓关系 | 主仓 `intellect-team` 以 `intellect-toolkit>=0.7.3,<0.8` 依赖本工程；两个 wheel 必须同装（D-TK5=A） |
+| 发布形态 | 独立仓库、独立 wheel；版本号沿用主程序主版本号（与 `intellect-team` 的 `[project].version` 同步） |
 
 ## 安装
 
 ```bash
 uv pip install -e ".[dev]"     # 开发
-uv build                        # 产出 dist/intellect_toolkit-0.1.0-*.whl
+uv build                        # 产出 dist/intellect_toolkit-0.7.3-*.whl
 ```
 
 要求 Python `>=3.12,<3.14`。
