@@ -267,7 +267,7 @@ class MCPToolServer:
             },
             "serverInfo": {
                 "name": "intellect-tools",
-                "version": "0.7.3",
+                "version": "0.7.4",
             },
         }
 
