@@ -69,7 +69,7 @@ class ToolMCPBridge:
         # Perform MCP initialize handshake
         init_response = self._send_request("initialize", {
             "protocolVersion": "2025-03-26",
-            "clientInfo": {"name": "intellect-agent", "version": "0.7.5"},
+            "clientInfo": {"name": "intellect-agent", "version": "0.8.9"},
         })
         if init_response is None:
             self._check_stderr()
