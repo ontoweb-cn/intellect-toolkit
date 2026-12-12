@@ -103,7 +103,13 @@ class MCPToolServer:
 
             name = entry.name
             schema = entry.schema
-            description = schema.get("description", "")
+            # closeout-1212（intellect-team CI 修复外溢）：kwarg 式注册的工具
+            # （schema 顶层无 description 键，如 agents_*）此前服务端永远
+            # 返回空 description——registry 登记 entry.description 却不被
+            # 本索引消费。回退到 entry.description 修复（CI 契约
+            # test_mcp_surface 断言非空 description；本地 PG 可达时 agents
+            # 工具入选即暴露）。
+            description = schema.get("description", "") or entry.description
 
             # Run availability check.  When expose_all is set, unavailable
             # tools are still listed but their description is annotated so
