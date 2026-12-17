@@ -34,6 +34,8 @@ import json
 import logging
 import os
 import platform
+
+from intellect_toolkit.intellect_constants import get_session_env
 import shlex
 import socket
 import subprocess
@@ -1678,7 +1680,7 @@ def _resolve_child_cwd(mode: str, staging_dir: str) -> str:
     """
     if mode != "project":
         return staging_dir
-    raw = os.environ.get("TERMINAL_CWD", "").strip()
+    raw = get_session_env("TERMINAL_CWD", "").strip()
     if raw:
         expanded = os.path.expanduser(raw)
         if os.path.isdir(expanded):

@@ -69,7 +69,11 @@ Usage:
 import json
 import logging
 
-from intellect_toolkit.intellect_constants import get_intellect_home, display_intellect_home
+from intellect_toolkit.intellect_constants import (
+    get_intellect_home,
+    get_intellect_home_override,
+    display_intellect_home,
+)
 import os
 import re
 from enum import Enum
@@ -88,8 +92,29 @@ logger = logging.getLogger(__name__)
 # All skills live in ~/.intellect/skills/ (seeded from bundled skills/ on install).
 # This is the single source of truth -- agent edits, hub installs, and bundled
 # skills all coexist here without polluting the git repo.
-INTELLECT_HOME = get_intellect_home()
-SKILLS_DIR = INTELLECT_HOME / "skills"
+_INITIAL_INTELLECT_HOME = get_intellect_home()
+_INITIAL_SKILLS_DIR = _INITIAL_INTELLECT_HOME / "skills"
+# Kept for backward-compatible imports/monkeypatching. Internal code must call
+# ``_skills_dir()`` so concurrent profile runs resolve per-context instead of
+# racing on these module globals.
+INTELLECT_HOME = _INITIAL_INTELLECT_HOME
+SKILLS_DIR = _INITIAL_SKILLS_DIR
+
+
+def _skills_dir() -> Path:
+    """Resolve the active skills directory dynamically.
+
+    Priority:
+      1. Context-local INTELLECT_HOME override (concurrent profile runs).
+      2. Module-level ``SKILLS_DIR`` when explicitly patched by callers/tests.
+      3. Live ``get_intellect_home()`` (env/default profile).
+    """
+    override = get_intellect_home_override()
+    if override:
+        return Path(override) / "skills"
+    if SKILLS_DIR != _INITIAL_SKILLS_DIR:
+        return Path(SKILLS_DIR)
+    return get_intellect_home() / "skills"
 
 # Anthropic-recommended limits for progressive disclosure efficiency
 MAX_NAME_LENGTH = 64
@@ -452,9 +477,8 @@ def _get_category_from_path(skill_path: Path) -> Optional[str]:
     For paths like: ~/.intellect/skills/mlops/axolotl/SKILL.md -> "mlops"
     Also works for external skill dirs configured via skills.external_dirs.
     """
-    # Try the module-level SKILLS_DIR first (respects monkeypatching in tests),
-    # then fall back to external dirs from config.
-    dirs_to_check = [SKILLS_DIR]
+    # Try the active profile skills dir first, then fall back to external dirs.
+    dirs_to_check = [_skills_dir()]
     try:
         from intellect_toolkit.agent.skill_utils import get_external_skills_dirs
         dirs_to_check.extend(get_external_skills_dirs())
@@ -568,16 +592,17 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
 
     # Scan local dir first, then external dirs (local takes precedence)
     # Scan order (later wins on name conflict): profile → team → project → member
+    skills_dir = _skills_dir()
     dirs_to_scan = []
-    if SKILLS_DIR.exists():
-        dirs_to_scan.append(SKILLS_DIR)
+    if skills_dir.exists():
+        dirs_to_scan.append(skills_dir)
 
     # ── Multi-user skill directories ────────────────────────────────────
     # Scan team skills/, project skills/, and member skills/ so that
     # skills defined in any layer are discoverable.  Later layers override
     # earlier ones on name conflict (handled by seen_names dedup in the
     # scan loop below).
-    _home = SKILLS_DIR.parent  # INTELLECT_HOME
+    _home = skills_dir.parent  # INTELLECT_HOME
     for _pattern, _label in [
         ("teams/*/skills", "team"),
         ("projects/*/skills", "project"),
@@ -664,8 +689,9 @@ def skills_list(category: str = None, task_id: str = None) -> str:
         JSON string with minimal skill info: name, description, category
     """
     try:
-        if not SKILLS_DIR.exists():
-            SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+        skills_dir = _skills_dir()
+        if not skills_dir.exists():
+            skills_dir.mkdir(parents=True, exist_ok=True)
             return json.dumps(
                 {
                     "success": True,
@@ -985,9 +1011,10 @@ def _skill_view_impl(
         from intellect_toolkit.agent.skill_utils import get_external_skills_dirs
 
         # Build list of all skill directories to search
+        skills_dir = _skills_dir()
         all_dirs = []
-        if SKILLS_DIR.exists():
-            all_dirs.append(SKILLS_DIR)
+        if skills_dir.exists():
+            all_dirs.append(skills_dir)
         all_dirs.extend(get_external_skills_dirs())
 
         if not all_dirs:
@@ -1107,7 +1134,7 @@ def _skill_view_impl(
         # Security: warn if skill is loaded from outside trusted directories
         # (local skills dir + configured external_dirs are all trusted)
         _outside_skills_dir = True
-        _trusted_dirs = [SKILLS_DIR.resolve()]
+        _trusted_dirs = [skills_dir.resolve()]
         try:
             _trusted_dirs.extend(d.resolve() for d in all_dirs[1:])
         except Exception:
@@ -1336,7 +1363,7 @@ def _skill_view_impl(
             linked_files["scripts"] = script_files
 
         try:
-            rel_path = str(skill_md.relative_to(SKILLS_DIR))
+            rel_path = str(skill_md.relative_to(skills_dir))
         except ValueError:
             # External skill — use path relative to the skill's own parent dir
             rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name

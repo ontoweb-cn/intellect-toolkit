@@ -30,6 +30,7 @@ from concurrent.futures import (
 )
 from typing import Any, Dict, List, Optional
 
+from intellect_toolkit.intellect_constants import get_session_env
 from intellect_toolkit.toolsets import TOOLSETS
 
 # Sentinel value used by the runtime provider system for providers that are
@@ -898,7 +899,7 @@ def _resolve_workspace_hint(parent_agent) -> Optional[str]:
     guessing `/workspace/...` for local repo tasks.
     """
     candidates = [
-        os.getenv("TERMINAL_CWD"),
+        get_session_env("TERMINAL_CWD", "") or None,
         getattr(
             getattr(parent_agent, "_subdirectory_hints", None), "working_dir", None
         ),

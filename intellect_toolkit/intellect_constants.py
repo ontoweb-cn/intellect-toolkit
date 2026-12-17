@@ -40,6 +40,20 @@ def get_intellect_home_override() -> str | None:
     return str(override)
 
 
+def get_session_env(name: str, default: str = "") -> str:
+    """Read a session-scoped value from ContextVars, falling back to os.environ.
+
+    Prefers the gateway's task-local context (e.g. ``TERMINAL_CWD`` set by
+    concurrent WebUI/ACP sessions) so tools don't race on process-global env.
+    """
+    try:
+        from gateway.session_context import get_session_env as _gateway_get
+        return _gateway_get(name, default)
+    except Exception:
+        value = os.environ.get(name)
+        return default if value is None else value
+
+
 def get_intellect_home() -> Path:
     """Return the Intellect home directory (default: ~/.intellect).
 
