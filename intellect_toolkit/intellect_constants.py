@@ -47,7 +47,7 @@ def get_session_env(name: str, default: str = "") -> str:
     concurrent WebUI/ACP sessions) so tools don't race on process-global env.
     """
     try:
-        from gateway.session_context import get_session_env as _gateway_get
+        from intellect_toolkit.session_context import get_session_env as _gateway_get
         return _gateway_get(name, default)
     except Exception:
         value = os.environ.get(name)

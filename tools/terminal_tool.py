@@ -204,7 +204,7 @@ def set_approval_callback(cb):
 def _get_sudo_password_cache_scope() -> str:
     """Return the cache scope for interactive sudo passwords."""
     try:
-        from gateway.session_context import get_session_env
+        from intellect_toolkit.session_context import get_session_env
 
         session_key = get_session_env("INTELLECT_SESSION_KEY", "")
     except Exception:
@@ -2212,7 +2212,7 @@ def terminal_tool(
                 # watch-pattern and completion notifications can be
                 # routed back to the correct chat/thread.
                 if background and (notify_on_complete or watch_patterns):
-                    from gateway.session_context import get_session_env as _gse
+                    from intellect_toolkit.session_context import get_session_env as _gse
                     _gw_platform = _gse("intellect_SESSION_PLATFORM", "")
                     if _gw_platform:
                         _gw_chat_id = _gse("intellect_SESSION_CHAT_ID", "")

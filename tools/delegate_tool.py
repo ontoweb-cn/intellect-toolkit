@@ -1576,7 +1576,7 @@ def _parent_session_id_for_delegate(parent_agent) -> Optional[str]:
     if sid:
         return sid
     try:
-        from gateway.session_context import get_session_env
+        from intellect_toolkit.session_context import get_session_env
 
         sid = str(get_session_env("intellect_SESSION_ID", "") or "").strip()
         return sid or None
@@ -1589,7 +1589,7 @@ def _restore_parent_session_context(parent_session_id: Optional[str]) -> None:
     if not parent_session_id:
         return
     try:
-        from gateway.session_context import set_current_session_id
+        from intellect_toolkit.session_context import set_current_session_id
 
         set_current_session_id(parent_session_id)
     except Exception:
@@ -1604,7 +1604,7 @@ def _publish_child_session_context(child) -> None:
     if not child_sid:
         return
     try:
-        from gateway.session_context import set_current_session_id
+        from intellect_toolkit.session_context import set_current_session_id
 
         set_current_session_id(child_sid)
     except Exception:

@@ -83,7 +83,6 @@ HOST_MODULES: frozenset[str] = frozenset(
         "gateway.platforms.yuanbao",
         "gateway.platforms.yuanbao_sticker",
         "gateway.run",
-        "gateway.session_context",
         "gateway.status",
         "intellect_cli",
         "intellect_cli.auth",
