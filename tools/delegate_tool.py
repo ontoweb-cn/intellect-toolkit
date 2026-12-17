@@ -970,6 +970,9 @@ def _build_child_progress_callback(
     _BATCH_SIZE = 5
     _batch: List[str] = []
     _tool_count = [0]  # per-subagent running counter (list for closure mutation)
+    _started_at = time.time()
+    _started_monotonic = time.monotonic()
+    _parent_session_id = getattr(parent_agent, "session_id", None)
 
     def _identity_kwargs() -> Dict[str, Any]:
         kw: Dict[str, Any] = {
@@ -987,6 +990,8 @@ def _build_child_progress_callback(
             kw["model"] = model
         if toolsets is not None:
             kw["toolsets"] = list(toolsets)
+        if _parent_session_id:
+            kw["parent_session_id"] = _parent_session_id
         kw["tool_count"] = _tool_count[0]
         return kw
 
@@ -997,6 +1002,33 @@ def _build_child_progress_callback(
             return
         payload = _identity_kwargs()
         payload.update(kwargs)  # caller overrides (e.g. status, duration_seconds)
+        # OPT-2: structured delegation trace (parent/child ids, tool count,
+        # timing).  IDs/counts/timing only — never prompt text or tool output.
+        elapsed_ms = round((time.monotonic() - _started_monotonic) * 1000.0, 1)
+        payload.setdefault("started_at", _started_at)
+        payload.setdefault("duration_ms", elapsed_ms)
+        if "status" not in payload:
+            payload["status"] = (
+                "completed"
+                if event_type in ("subagent.complete", "subagent_progress")
+                else "running"
+            )
+        payload["trace"] = {
+            "schema": "intellect.delegation.trace.v1",
+            "event": event_type,
+            "subagent_id": payload.get("subagent_id"),
+            "parent_id": payload.get("parent_id"),
+            "parent_session_id": payload.get("parent_session_id"),
+            "task_index": payload.get("task_index"),
+            "task_count": payload.get("task_count"),
+            "depth": payload.get("depth"),
+            "model": payload.get("model"),
+            "status": payload.get("status"),
+            "started_at": payload.get("started_at"),
+            "duration_ms": payload.get("duration_ms"),
+            "tool_count": payload.get("tool_count"),
+            "tool_name": tool_name or payload.get("tool_name") or "",
+        }
         try:
             parent_cb(event_type, tool_name, preview, args, **payload)
         except Exception as e:
