@@ -39,7 +39,11 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from intellect_toolkit.intellect_constants import get_intellect_home, display_intellect_home
+from intellect_toolkit.intellect_constants import (
+    get_intellect_home,
+    get_intellect_home_override,
+    display_intellect_home,
+)
 from typing import Dict, Any, List, Optional, Tuple
 
 from intellect_toolkit.utils import atomic_replace, is_truthy_value
@@ -106,8 +110,29 @@ import yaml
 
 
 # All skills live in ~/.intellect/skills/ (single source of truth)
-INTELLECT_HOME = get_intellect_home()
-SKILLS_DIR = INTELLECT_HOME / "skills"
+_INITIAL_INTELLECT_HOME = get_intellect_home()
+_INITIAL_SKILLS_DIR = _INITIAL_INTELLECT_HOME / "skills"
+# Kept for backward-compatible imports/monkeypatching. Internal code must call
+# ``_skills_dir()`` so concurrent profile runs resolve per-context instead of
+# racing on these module globals.
+INTELLECT_HOME = _INITIAL_INTELLECT_HOME
+SKILLS_DIR = _INITIAL_SKILLS_DIR
+
+
+def _skills_dir() -> Path:
+    """Resolve the active skills directory dynamically.
+
+    Priority:
+      1. Context-local INTELLECT_HOME override (concurrent profile runs).
+      2. Module-level ``SKILLS_DIR`` when explicitly patched by callers/tests.
+      3. Live ``get_intellect_home()`` (env/default profile).
+    """
+    override = get_intellect_home_override()
+    if override:
+        return Path(override) / "skills"
+    if SKILLS_DIR != _INITIAL_SKILLS_DIR:
+        return Path(SKILLS_DIR)
+    return get_intellect_home() / "skills"
 
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
@@ -132,7 +157,7 @@ def _containing_skills_root(skill_path: Path) -> Path:
             return root
         except (ValueError, OSError):
             continue
-    return SKILLS_DIR
+    return _skills_dir()
 
 
 def _pinned_guard(name: str) -> Optional[str]:
@@ -271,9 +296,10 @@ def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[st
 
 def _resolve_skill_dir(name: str, category: str = None) -> Path:
     """Build the directory path for a new skill, optionally under a category."""
+    skills_dir = _skills_dir()
     if category:
-        return SKILLS_DIR / category / name
-    return SKILLS_DIR / name
+        return skills_dir / category / name
+    return skills_dir / name
 
 
 def _find_skill(name: str) -> Optional[Dict[str, Any]]:
@@ -319,7 +345,8 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
 
     # Collect (profile_name, skills_dir) for every profile EXCEPT the
     # one whose SKILLS_DIR we already searched in _find_skill().
-    active_dir = SKILLS_DIR.resolve() if SKILLS_DIR.exists() else SKILLS_DIR
+    active_skills_dir = _skills_dir()
+    active_dir = active_skills_dir.resolve() if active_skills_dir.exists() else active_skills_dir
     candidates: List[Tuple[str, Path]] = []
 
     # Default profile (~/.intellect/skills) — only consider when active is non-default.
@@ -503,6 +530,7 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
         }
 
     # Create the skill directory
+    skills_dir = _skills_dir()
     skill_dir = _resolve_skill_dir(name, category)
     skill_dir.mkdir(parents=True, exist_ok=True)
 
@@ -519,7 +547,7 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     result = {
         "success": True,
         "message": f"Skill '{name}' created.",
-        "path": str(skill_dir.relative_to(SKILLS_DIR)),
+        "path": str(skill_dir.relative_to(skills_dir)),
         "skill_md": str(skill_md),
     }
     if category:

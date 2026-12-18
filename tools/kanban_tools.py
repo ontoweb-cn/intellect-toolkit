@@ -121,7 +121,7 @@ def _stamp_worker_session_metadata(
     if os.environ.get("INTELLECT_KANBAN_TASK") != task_id:
         return metadata
     try:
-        from gateway.session_context import get_session_env
+        from intellect_toolkit.session_context import get_session_env
 
         session_id = get_session_env("intellect_SESSION_ID", "")
     except Exception:
@@ -748,7 +748,7 @@ def _handle_create(args: dict, **kw) -> str:
     session_id = args.get("session_id")
     if not session_id:
         try:
-            from gateway.session_context import get_session_env
+            from intellect_toolkit.session_context import get_session_env
 
             session_id = get_session_env("intellect_SESSION_ID", "") or None
         except Exception:

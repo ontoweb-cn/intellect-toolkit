@@ -30,6 +30,7 @@ from concurrent.futures import (
 )
 from typing import Any, Dict, List, Optional
 
+from intellect_toolkit.intellect_constants import get_session_env
 from intellect_toolkit.toolsets import TOOLSETS
 
 # Sentinel value used by the runtime provider system for providers that are
@@ -898,7 +899,7 @@ def _resolve_workspace_hint(parent_agent) -> Optional[str]:
     guessing `/workspace/...` for local repo tasks.
     """
     candidates = [
-        os.getenv("TERMINAL_CWD"),
+        get_session_env("TERMINAL_CWD", "") or None,
         getattr(
             getattr(parent_agent, "_subdirectory_hints", None), "working_dir", None
         ),
@@ -969,6 +970,9 @@ def _build_child_progress_callback(
     _BATCH_SIZE = 5
     _batch: List[str] = []
     _tool_count = [0]  # per-subagent running counter (list for closure mutation)
+    _started_at = time.time()
+    _started_monotonic = time.monotonic()
+    _parent_session_id = getattr(parent_agent, "session_id", None)
 
     def _identity_kwargs() -> Dict[str, Any]:
         kw: Dict[str, Any] = {
@@ -986,6 +990,8 @@ def _build_child_progress_callback(
             kw["model"] = model
         if toolsets is not None:
             kw["toolsets"] = list(toolsets)
+        if _parent_session_id:
+            kw["parent_session_id"] = _parent_session_id
         kw["tool_count"] = _tool_count[0]
         return kw
 
@@ -996,6 +1002,33 @@ def _build_child_progress_callback(
             return
         payload = _identity_kwargs()
         payload.update(kwargs)  # caller overrides (e.g. status, duration_seconds)
+        # OPT-2: structured delegation trace (parent/child ids, tool count,
+        # timing).  IDs/counts/timing only — never prompt text or tool output.
+        elapsed_ms = round((time.monotonic() - _started_monotonic) * 1000.0, 1)
+        payload.setdefault("started_at", _started_at)
+        payload.setdefault("duration_ms", elapsed_ms)
+        if "status" not in payload:
+            payload["status"] = (
+                "completed"
+                if event_type in ("subagent.complete", "subagent_progress")
+                else "running"
+            )
+        payload["trace"] = {
+            "schema": "intellect.delegation.trace.v1",
+            "event": event_type,
+            "subagent_id": payload.get("subagent_id"),
+            "parent_id": payload.get("parent_id"),
+            "parent_session_id": payload.get("parent_session_id"),
+            "task_index": payload.get("task_index"),
+            "task_count": payload.get("task_count"),
+            "depth": payload.get("depth"),
+            "model": payload.get("model"),
+            "status": payload.get("status"),
+            "started_at": payload.get("started_at"),
+            "duration_ms": payload.get("duration_ms"),
+            "tool_count": payload.get("tool_count"),
+            "tool_name": tool_name or payload.get("tool_name") or "",
+        }
         try:
             parent_cb(event_type, tool_name, preview, args, **payload)
         except Exception as e:
@@ -1575,7 +1608,7 @@ def _parent_session_id_for_delegate(parent_agent) -> Optional[str]:
     if sid:
         return sid
     try:
-        from gateway.session_context import get_session_env
+        from intellect_toolkit.session_context import get_session_env
 
         sid = str(get_session_env("intellect_SESSION_ID", "") or "").strip()
         return sid or None
@@ -1588,7 +1621,7 @@ def _restore_parent_session_context(parent_session_id: Optional[str]) -> None:
     if not parent_session_id:
         return
     try:
-        from gateway.session_context import set_current_session_id
+        from intellect_toolkit.session_context import set_current_session_id
 
         set_current_session_id(parent_session_id)
     except Exception:
@@ -1603,7 +1636,7 @@ def _publish_child_session_context(child) -> None:
     if not child_sid:
         return
     try:
-        from gateway.session_context import set_current_session_id
+        from intellect_toolkit.session_context import set_current_session_id
 
         set_current_session_id(child_sid)
     except Exception:

@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 
 from intellect_toolkit.agent.file_safety import get_read_block_error
+from intellect_toolkit.intellect_constants import get_session_env
 from tools.binary_extensions import has_binary_extension
 from tools.file_operations import (
     ShellFileOperations,
@@ -139,7 +140,7 @@ def _resolve_base_dir(task_id: str = "default") -> Path:
     if live:
         base = Path(live).expanduser()
     else:
-        raw = os.environ.get("TERMINAL_CWD")
+        raw = get_session_env("TERMINAL_CWD", "")
         base = Path(raw).expanduser() if raw else Path(os.getcwd())
     if not base.is_absolute():
         # A relative base (".", "./sub", "..") is anchored to the process cwd

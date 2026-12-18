@@ -20,7 +20,7 @@ from intellect_toolkit import host_api
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIRS = ("intellect_toolkit", "tools", "python_tool_server", "plugins")
 HOST_IMPORT = re.compile(
-    r"^\s*(?:from|import)\s+((?:agent|gateway|intellect_cli|cron|providers)(?:\.[a-zA-Z0-9_]+)*)",
+    r"^\s*(?:from|import)\s+((?:agent|intellect_platform|intellect_cli|cron|providers|plugins\.platforms)(?:\.[a-zA-Z0-9_]+)*)",
     re.MULTILINE,
 )
 
@@ -48,9 +48,9 @@ def test_require_raises_typed_error_when_host_missing():
     if host_api.host_available():
         pytest.skip("主程序可用，独立模式断言不适用")
     with pytest.raises(host_api.HostCapabilityUnavailable) as exc:
-        host_api.require("gateway.session_context")
+        host_api.require("intellect_platform.status")
     assert exc.value.code == "HOST_CAPABILITY_UNAVAILABLE"
-    assert "gateway.session_context" in str(exc.value)
+    assert "intellect_platform.status" in str(exc.value)
 
 
 def test_guard_is_noop_when_host_available():
@@ -72,7 +72,7 @@ def test_standalone_process_gets_actionable_error():
     code = (
         "import tools\n"
         "try:\n"
-        "    import gateway.session_context\n"
+        "    import intellect_platform.status\n"
         "except Exception as exc:\n"
         "    assert type(exc).__name__ == 'HostCapabilityUnavailable', type(exc).__name__\n"
         "    assert 'HOST' not in str(exc) or '主程序' in str(exc)\n"

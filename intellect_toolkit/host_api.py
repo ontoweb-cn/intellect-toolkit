@@ -38,7 +38,7 @@ __all__ = [
 ]
 
 # 反向依赖清单：由
-#   grep -rhoE '(from|import) (agent|gateway|intellect_cli|cron|providers)(\.[a-zA-Z0-9_]+)*' \
+#   grep -rhoE '(from|import) (agent|intellect_platform|intellect_cli|cron|providers|plugins\.platforms)(\.[a-zA-Z0-9_]+)*' \
 #     tools/ python_tool_server/ plugins/ intellect_toolkit/ --include='*.py' \
 #   | sed -E 's/^(from|import) //' | sort -u
 # 生成；`tests/test_host_api.py::test_registry_covers_all_imports` 守卫漂移。
@@ -67,24 +67,6 @@ HOST_MODULES: frozenset[str] = frozenset(
         "agent.tts_registry",
         "agent.video_gen_registry",
         "cron",
-        "gateway.channel_directory",
-        "gateway.config",
-        "gateway.mirror",
-        "gateway.platform_registry",
-        "gateway.platforms.base",
-        "gateway.platforms.bluebubbles",
-        "gateway.platforms.feishu",
-        "gateway.platforms.matrix",
-        "gateway.platforms.signal_rate_limit",
-        "gateway.platforms.slack",
-        "gateway.platforms.telegram",
-        "gateway.platforms.wecom",
-        "gateway.platforms.weixin",
-        "gateway.platforms.yuanbao",
-        "gateway.platforms.yuanbao_sticker",
-        "gateway.run",
-        "gateway.session_context",
-        "gateway.status",
         "intellect_cli",
         "intellect_cli.auth",
         "intellect_cli.dep_ensure",
@@ -94,6 +76,23 @@ HOST_MODULES: frozenset[str] = frozenset(
         "intellect_cli.profiles",
         "intellect_cli.runtime_provider",
         "intellect_cli.wiki_guard",
+        "intellect_platform.channel_directory",
+        "intellect_platform.config",
+        "intellect_platform.mirror",
+        "intellect_platform.platform_registry",
+        "intellect_platform.platforms.base",
+        "intellect_platform.platforms.signal_rate_limit",
+        "intellect_platform.platforms.yuanbao_sticker",
+        "intellect_platform.runtime_bridge",
+        "intellect_platform.status",
+        "plugins.platforms.bluebubbles.adapter",
+        "plugins.platforms.feishu.adapter",
+        "plugins.platforms.matrix.adapter",
+        "plugins.platforms.slack.adapter",
+        "plugins.platforms.telegram.adapter",
+        "plugins.platforms.wecom.adapter",
+        "plugins.platforms.weixin.adapter",
+        "plugins.platforms.yuanbao.adapter",
         "providers",
     }
 )
@@ -152,8 +151,8 @@ def _module_available(module: str) -> bool:
 
 
 # 父包也要拦截：清单只登记用到的子模块，若只拦子模块，用户会先撞上
-# ModuleNotFoundError('gateway')，看不到处置建议。
-_ROOTS = ("agent", "gateway", "intellect_cli", "cron", "providers")
+# ModuleNotFoundError，看不到处置建议。
+_ROOTS = ("agent", "intellect_platform", "intellect_cli", "cron", "providers", "plugins.platforms")
 
 
 def _matches(fullname: str) -> bool:

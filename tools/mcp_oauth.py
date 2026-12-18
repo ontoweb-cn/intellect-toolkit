@@ -109,12 +109,15 @@ _USER_SKIPPED_SENTINEL = "__intellect_user_skipped__"
 # ---------------------------------------------------------------------------
 
 
-def _get_token_dir() -> Path:
+def _get_token_dir(profile_home: str | Path | None = None) -> Path:
     """Return the directory for MCP OAuth token files.
 
-    Uses INTELLECT_HOME so each profile gets its own OAuth tokens.
+    Uses the supplied profile home when given (concurrent per-profile MCP
+    connections), otherwise the active INTELLECT_HOME.
     Layout: ``INTELLECT_HOME/mcp-tokens/``
     """
+    if profile_home is not None and str(profile_home).strip():
+        return Path(os.path.expanduser(str(profile_home))) / "mcp-tokens"
     return Path(get_intellect_home()) / "mcp-tokens"
 
 
@@ -220,17 +223,18 @@ class intellectTokenStorage:
         INTELLECT_HOME/mcp-tokens/<server_name>.meta.json     -- oauth server metadata
     """
 
-    def __init__(self, server_name: str):
+    def __init__(self, server_name: str, profile_home: str | Path | None = None):
         self._server_name = _safe_filename(server_name)
+        self._profile_home = profile_home
 
     def _tokens_path(self) -> Path:
-        return _get_token_dir() / f"{self._server_name}.json"
+        return _get_token_dir(self._profile_home) / f"{self._server_name}.json"
 
     def _client_info_path(self) -> Path:
-        return _get_token_dir() / f"{self._server_name}.client.json"
+        return _get_token_dir(self._profile_home) / f"{self._server_name}.client.json"
 
     def _meta_path(self) -> Path:
-        return _get_token_dir() / f"{self._server_name}.meta.json"
+        return _get_token_dir(self._profile_home) / f"{self._server_name}.meta.json"
 
     # -- tokens ------------------------------------------------------------
 
@@ -619,9 +623,12 @@ def _paste_callback_reader(result: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def remove_oauth_tokens(server_name: str) -> None:
+def remove_oauth_tokens(server_name: str, profile_home: str | Path | None = None) -> None:
     """Delete stored OAuth tokens and client info for a server."""
-    storage = intellectTokenStorage(server_name)
+    if profile_home is not None:
+        storage = intellectTokenStorage(server_name, profile_home=profile_home)
+    else:
+        storage = intellectTokenStorage(server_name)
     storage.remove()
     logger.info("OAuth tokens removed for '%s'", server_name)
 
@@ -721,6 +728,7 @@ def build_oauth_auth(
     server_name: str,
     server_url: str,
     oauth_config: dict | None = None,
+    profile_home: str | Path | None = None,
 ) -> "OAuthClientProvider | None":
     """Build an ``httpx.Auth``-compatible OAuth handler for an MCP server.
 
@@ -746,7 +754,10 @@ def build_oauth_auth(
         return None
 
     cfg = dict(oauth_config or {})  # copy — we mutate _resolved_port
-    storage = intellectTokenStorage(server_name)
+    if profile_home is not None:
+        storage = intellectTokenStorage(server_name, profile_home=profile_home)
+    else:
+        storage = intellectTokenStorage(server_name)
 
     if not _is_interactive() and not storage.has_cached_tokens():
         logger.warning(

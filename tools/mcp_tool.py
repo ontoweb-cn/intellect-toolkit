@@ -90,10 +90,14 @@ import sys
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-from intellect_toolkit.intellect_constants import get_intellect_home
+from intellect_toolkit.intellect_constants import (
+    get_intellect_home,
+    get_intellect_home_override,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -296,12 +300,52 @@ _ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
 # Security helpers
 # ---------------------------------------------------------------------------
 
-def _build_safe_env(user_env: Optional[dict]) -> dict:
+def _normalize_profile_home(profile_home: Optional[Any] = None) -> str:
+    """Return a canonical profile-home key for MCP registry/OAuth isolation."""
+    if profile_home is None or str(profile_home).strip() == "":
+        try:
+            raw: Any = get_intellect_home()
+        except Exception:
+            raw = os.path.expanduser("~/.intellect")
+    else:
+        raw = profile_home
+    try:
+        return os.path.realpath(os.path.expanduser(str(raw)))
+    except Exception:
+        return str(raw)
+
+
+def _current_profile_home() -> str:
+    """Profile home resolved from the current call context (override/env)."""
+    return _normalize_profile_home(None)
+
+
+def _call_profile_home(profile_home: Optional[Any]) -> Optional[str]:
+    """Profile to use when dispatching an MCP tool call.
+
+    Honors a context-local override when present (overlapping WebUI runs)
+    before falling back to the profile captured at registration time.
+    """
+    override = get_intellect_home_override()
+    if override:
+        return _normalize_profile_home(override)
+    return profile_home
+
+
+def _build_safe_env(
+    user_env: Optional[dict],
+    profile_home: Optional[Any] = None,
+) -> dict:
     """Build a filtered environment dict for stdio subprocesses.
 
     Only passes through safe baseline variables (PATH, HOME, etc.) and XDG_*
     variables from the current process environment, plus any variables
     explicitly specified by the user in the server config.
+
+    When ``profile_home`` is supplied (concurrent per-profile MCP sessions),
+    the subprocess gets that profile's ``INTELLECT_HOME`` (and per-profile
+    ``HOME`` when ``<profile>/home`` exists) instead of inheriting the parent
+    process's shared environment.
 
     This prevents accidentally leaking secrets like API keys, tokens, or
     credentials to MCP server subprocesses.
@@ -310,6 +354,12 @@ def _build_safe_env(user_env: Optional[dict]) -> dict:
     for key, value in os.environ.items():
         if key in _SAFE_ENV_KEYS or key.startswith("XDG_"):
             env[key] = value
+    if profile_home is not None and str(profile_home).strip():
+        resolved = os.path.expanduser(str(profile_home))
+        env["INTELLECT_HOME"] = resolved
+        profile_sub_home = os.path.join(resolved, "home")
+        if os.path.isdir(profile_sub_home):
+            env["HOME"] = profile_sub_home
     if user_env:
         env.update(user_env)
     return env
@@ -402,7 +452,11 @@ def _prepend_path(env: dict, directory: str) -> dict:
     return updated
 
 
-def _resolve_stdio_command(command: str, env: dict) -> tuple[str, dict]:
+def _resolve_stdio_command(
+    command: str,
+    env: dict,
+    profile_home: Optional[Any] = None,
+) -> tuple[str, dict]:
     """Resolve a stdio MCP command against the exact subprocess environment.
 
     This primarily exists to make bare ``npx``/``npm``/``node`` commands work
@@ -417,7 +471,10 @@ def _resolve_stdio_command(command: str, env: dict) -> tuple[str, dict]:
         if which_hit:
             resolved_command = which_hit
         elif resolved_command in {"npx", "npm", "node"}:
-            intellect_home = str(get_intellect_home())
+            if profile_home is not None and str(profile_home).strip():
+                intellect_home = os.path.expanduser(str(profile_home))
+            else:
+                intellect_home = str(get_intellect_home())
             candidates = [
                 os.path.join(intellect_home, "node", "bin", resolved_command),
                 os.path.join(os.path.expanduser("~"), ".local", "bin", resolved_command),
@@ -484,17 +541,17 @@ def _cache_mcp_image_block(block) -> str:
         return ""
 
     try:
-        from gateway.platforms.base import cache_image_from_bytes
+        from intellect_platform.platforms.base import cache_image_from_bytes
 
         image_path = cache_image_from_bytes(
             raw_bytes,
             ext=_mcp_image_extension_for_mime_type(normalized_mime),
         )
     except ImportError:
-        # gateway.platforms.base not importable in this process (e.g. cron
+        # intellect_platform.platforms.base not importable in this process (e.g. cron
         # without gateway deps). Fall back to silently dropping — callers
         # get any text blocks that did parse.
-        logger.debug("MCP image caching skipped — gateway.platforms.base unavailable")
+        logger.debug("MCP image caching skipped — intellect_platform.platforms.base unavailable")
         return ""
     except Exception as exc:
         logger.warning("MCP image block cache failed: %s", exc)
@@ -1108,11 +1165,14 @@ class MCPServerTask:
         "_tools", "_error", "_config",
         "_sampling", "_registered_tool_names", "_auth_type", "_refresh_lock",
         "_rpc_lock", "_pending_refresh_tasks",
-        "initialize_result",
+        "initialize_result", "profile_home",
     )
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, profile_home: Optional[Any] = None):
         self.name = name
+        self.profile_home: Optional[str] = (
+            _normalize_profile_home(profile_home) if profile_home is not None else None
+        )
         self.session: Optional[Any] = None
         self.tool_timeout: float = _DEFAULT_TOOL_TIMEOUT
         self._task: Optional[asyncio.Task] = None
@@ -1356,8 +1416,10 @@ class MCPServerTask:
                 f"MCP server '{self.name}' has no 'command' in config"
             )
 
-        safe_env = _build_safe_env(user_env)
-        command, safe_env = _resolve_stdio_command(command, safe_env)
+        safe_env = _build_safe_env(user_env, profile_home=self.profile_home)
+        command, safe_env = _resolve_stdio_command(
+            command, safe_env, profile_home=self.profile_home,
+        )
 
         # Check package against OSV malware database before spawning
         from tools.osv_check import check_package_for_malware
@@ -1428,7 +1490,7 @@ class MCPServerTask:
             # on Linux, where setsid() children escape the parent cgroup).
             # Mark them as orphans so the next cleanup sweep can reap them.
             if new_pids:
-                from gateway.status import _pid_exists
+                from intellect_platform.status import _pid_exists
                 _killpg = getattr(os, "killpg", None)
                 with _lock:
                     for _pid in new_pids:
@@ -1487,9 +1549,24 @@ class MCPServerTask:
         if self._auth_type == "oauth":
             try:
                 from tools.mcp_oauth_manager import get_manager
-                _oauth_auth = get_manager().get_or_build_provider(
-                    self.name, url, config.get("oauth"),
-                )
+                _manager = get_manager()
+                if self.profile_home is not None:
+                    try:
+                        _oauth_auth = _manager.get_or_build_provider(
+                            self.name, url, config.get("oauth"),
+                            profile_home=self.profile_home,
+                        )
+                    except TypeError as exc:
+                        if _is_profile_kwarg_type_error(exc):
+                            _oauth_auth = _manager.get_or_build_provider(
+                                self.name, url, config.get("oauth"),
+                            )
+                        else:
+                            raise
+                else:
+                    _oauth_auth = _manager.get_or_build_provider(
+                        self.name, url, config.get("oauth"),
+                    )
             except Exception as exc:
                 logger.warning("MCP OAuth setup failed for '%s': %s", self.name, exc)
                 raise
@@ -1862,7 +1939,127 @@ class MCPServerTask:
 # Module-level state
 # ---------------------------------------------------------------------------
 
-_servers: Dict[str, MCPServerTask] = {}
+class _ServerRegistry(dict):
+    """dict-compatible MCP server registry keyed by ``(profile_home, name)``.
+
+    Production connections are stored under canonical tuple keys so identical
+    server names in different profiles never collide. Plain string-key access
+    remains supported as a legacy/test compatibility namespace:
+    ``_servers["srv"] = server`` and ``_servers.get("srv")`` still work, and
+    internal helpers fall back to a string key only when the canonical tuple
+    key is absent (production never writes string keys).
+    """
+
+    @staticmethod
+    def _current_key(name: str) -> tuple[str, str]:
+        return (_current_profile_home(), name)
+
+    def __contains__(self, key):
+        if isinstance(key, str):
+            if dict.__contains__(self, self._current_key(key)):
+                return True
+        return dict.__contains__(self, key)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            current = self._current_key(key)
+            if dict.__contains__(self, current):
+                return dict.__getitem__(self, current)
+        return dict.__getitem__(self, key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def pop(self, key, *default):
+        if isinstance(key, str):
+            current = self._current_key(key)
+            if dict.__contains__(self, current):
+                return dict.pop(self, current)
+        return dict.pop(self, key, *default)
+
+
+_servers: Dict[Any, MCPServerTask] = _ServerRegistry()
+
+
+def _server_key(
+    server_name: str,
+    profile_home: Optional[Any] = None,
+) -> tuple[str, str]:
+    profile = (
+        _normalize_profile_home(profile_home)
+        if profile_home is not None
+        else _current_profile_home()
+    )
+    return (profile, server_name)
+
+
+def _get_server(
+    server_name: str,
+    profile_home: Optional[Any] = None,
+    servers: Optional[Dict[Any, MCPServerTask]] = None,
+) -> Optional[MCPServerTask]:
+    """Look up a connected server by profile + name with legacy fallback.
+
+    Caller should hold ``_lock`` when accessing shared ``_servers``.
+    """
+    registry_ = _servers if servers is None else servers
+    if not isinstance(registry_, _ServerRegistry):
+        # Tests may patch ``_servers`` with a plain dict keyed by name.
+        if dict.__contains__(registry_, server_name):
+            return dict.get(registry_, server_name)
+        return dict.get(registry_, _server_key(server_name, profile_home))
+
+    key = _server_key(server_name, profile_home)
+    if dict.__contains__(registry_, key):
+        return dict.__getitem__(registry_, key)
+    # Legacy/test string-key compatibility (e.g. ``_servers["srv"] = stub``).
+    if dict.__contains__(registry_, server_name):
+        return dict.__getitem__(registry_, server_name)
+    return None
+
+
+def _set_server(
+    server_name: str,
+    server: MCPServerTask,
+    profile_home: Optional[Any] = None,
+) -> None:
+    """Store a server under its profile-scoped key (caller holds ``_lock``)."""
+    if isinstance(_servers, _ServerRegistry):
+        dict.__setitem__(_servers, _server_key(server_name, profile_home), server)
+    else:
+        dict.__setitem__(_servers, server_name, server)
+
+
+def connected_server_names(profile_home: Optional[Any] = None) -> List[str]:
+    """Return connected server names for *profile_home* (default: all)."""
+    with _lock:
+        if profile_home is None:
+            names: List[str] = []
+            for key, server in _servers.items():
+                name = key[1] if isinstance(key, tuple) else key
+                if isinstance(name, str):
+                    names.append(name)
+                else:
+                    names.append(getattr(server, "name", str(name)))
+            return names
+        target = _normalize_profile_home(profile_home)
+        names = []
+        for key, server in _servers.items():
+            if isinstance(key, tuple):
+                matches = key[0] == target
+                name = key[1]
+            else:
+                ph = getattr(server, "profile_home", None)
+                matches = (
+                    ph is not None and _normalize_profile_home(ph) == target
+                )
+                name = key
+            if matches:
+                names.append(str(name))
+        return names
 
 # Circuit breaker: consecutive error counts per server.  After
 # _CIRCUIT_BREAKER_THRESHOLD consecutive failures, the handler returns
@@ -1881,34 +2078,44 @@ _servers: Dict[str, MCPServerTask] = {}
 # the breaker most recently transitioned into the open state. Use the
 # ``_bump_server_error`` / ``_reset_server_error`` helpers to mutate
 # this state — they keep the count and timestamp in sync.
-_server_error_counts: Dict[str, int] = {}
-_server_breaker_opened_at: Dict[str, float] = {}
+_server_error_counts: Dict[Any, int] = {}
+_server_breaker_opened_at: Dict[Any, float] = {}
 _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN_SEC = 60.0
 
 
-def _bump_server_error(server_name: str) -> None:
+def _breaker_key(server_name: str, profile_home: Optional[Any] = None) -> Any:
+    """Breaker key: raw server name for legacy/no-profile callers, tuple for
+    explicit profile-scoped handlers so failures don't bleed across profiles."""
+    if profile_home is None:
+        return server_name
+    return _server_key(server_name, profile_home)
+
+
+def _bump_server_error(server_name: str, profile_home: Optional[Any] = None) -> None:
     """Increment the consecutive-failure count for ``server_name``.
 
     When the count crosses :data:`_CIRCUIT_BREAKER_THRESHOLD`, stamp the
     breaker-open timestamp so the cooldown clock starts (or re-starts,
     for probe failures in the half-open state).
     """
-    n = _server_error_counts.get(server_name, 0) + 1
-    _server_error_counts[server_name] = n
+    key = _breaker_key(server_name, profile_home)
+    n = _server_error_counts.get(key, 0) + 1
+    _server_error_counts[key] = n
     if n >= _CIRCUIT_BREAKER_THRESHOLD:
-        _server_breaker_opened_at[server_name] = time.monotonic()
+        _server_breaker_opened_at[key] = time.monotonic()
 
 
-def _reset_server_error(server_name: str) -> None:
+def _reset_server_error(server_name: str, profile_home: Optional[Any] = None) -> None:
     """Fully close the breaker for ``server_name``.
 
     Clears both the failure count and the breaker-open timestamp. Call
     this on any unambiguous success signal (successful tool call,
     successful reconnect, manual /mcp refresh).
     """
-    _server_error_counts[server_name] = 0
-    _server_breaker_opened_at.pop(server_name, None)
+    key = _breaker_key(server_name, profile_home)
+    _server_error_counts[key] = 0
+    _server_breaker_opened_at.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1986,6 +2193,7 @@ def _handle_auth_error_and_retry(
     exc: BaseException,
     retry_call,
     op_description: str,
+    profile_home: Optional[Any] = None,
 ):
     """Attempt auth recovery and one retry; return None to fall through.
 
@@ -2022,6 +2230,15 @@ def _handle_auth_error_and_retry(
     manager = get_manager()
 
     async def _recover():
+        if profile_home is not None:
+            try:
+                return await manager.handle_401(
+                    server_name, None, profile_home=profile_home,
+                )
+            except TypeError as exc:
+                if _is_profile_kwarg_type_error(exc):
+                    return await manager.handle_401(server_name, None)
+                raise
         return await manager.handle_401(server_name, None)
 
     try:
@@ -2035,7 +2252,7 @@ def _handle_auth_error_and_retry(
 
     if recovered:
         with _lock:
-            srv = _servers.get(server_name)
+            srv = _get_server(server_name, profile_home)
         if srv is not None and hasattr(srv, "_reconnect_event"):
             loop = _mcp_loop
             if loop is not None and loop.is_running():
@@ -2070,17 +2287,17 @@ def _handle_auth_error_and_retry(
         # bumps the count again).  The post-reset retry still goes
         # through _bump_server_error on failure, so a genuinely broken
         # server will re-trip the breaker as normal.
-        _reset_server_error(server_name)
+        _reset_server_error(server_name, profile_home)
 
         try:
             result = retry_call()
             try:
                 parsed = json.loads(result)
                 if "error" not in parsed:
-                    _reset_server_error(server_name)
+                    _reset_server_error(server_name, profile_home)
                     return result
             except (json.JSONDecodeError, TypeError):
-                _reset_server_error(server_name)
+                _reset_server_error(server_name, profile_home)
                 return result
         except Exception as retry_exc:
             logger.warning(
@@ -2091,7 +2308,7 @@ def _handle_auth_error_and_retry(
     # No recovery available, or retry also failed: surface a structured
     # needs_reauth error. Bumps the circuit breaker so the model stops
     # retrying the tool.
-    _bump_server_error(server_name)
+    _bump_server_error(server_name, profile_home)
     return json.dumps({
         "error": (
             f"MCP server '{server_name}' requires re-authentication. "
@@ -2155,6 +2372,7 @@ def _handle_session_expired_and_retry(
     exc: BaseException,
     retry_call,
     op_description: str,
+    profile_home: Optional[Any] = None,
 ):
     """Trigger a transport reconnect and retry once on session expiry.
 
@@ -2183,7 +2401,7 @@ def _handle_session_expired_and_retry(
         return None
 
     with _lock:
-        srv = _servers.get(server_name)
+        srv = _get_server(server_name, profile_home)
     if srv is None or not hasattr(srv, "_reconnect_event"):
         return None
 
@@ -2220,10 +2438,10 @@ def _handle_session_expired_and_retry(
         try:
             parsed = json.loads(result)
             if "error" not in parsed:
-                _server_error_counts[server_name] = 0
+                _reset_server_error(server_name, profile_home)
                 return result
         except (json.JSONDecodeError, TypeError):
-            _server_error_counts[server_name] = 0
+            _reset_server_error(server_name, profile_home)
             return result
     except Exception as retry_exc:
         logger.warning(
@@ -2450,7 +2668,11 @@ def _load_mcp_config() -> Dict[str, dict]:
 # Server connection helper
 # ---------------------------------------------------------------------------
 
-async def _connect_server(name: str, config: dict) -> MCPServerTask:
+async def _connect_server(
+    name: str,
+    config: dict,
+    profile_home: Optional[Any] = None,
+) -> MCPServerTask:
     """Create an MCPServerTask, start it, and return when ready.
 
     The server Task keeps the connection alive in the background.
@@ -2461,16 +2683,44 @@ async def _connect_server(name: str, config: dict) -> MCPServerTask:
         ImportError: if HTTP transport is needed but not available.
         Exception: on connection or initialization failure.
     """
-    server = MCPServerTask(name)
+    server = MCPServerTask(name, profile_home=_normalize_profile_home(profile_home))
     await server.start(config)
     return server
+
+
+def _is_profile_kwarg_type_error(exc: TypeError) -> bool:
+    msg = str(exc)
+    return "profile_home" in msg or "unexpected keyword" in msg
+
+
+async def _connect_server_for_profile(
+    name: str,
+    config: dict,
+    profile_home: str,
+) -> MCPServerTask:
+    """Call ``_connect_server`` with profile_home, tolerating test doubles.
+
+    Existing tests monkeypatch ``_connect_server`` with 2-argument fakes;
+    retry without the keyword when the TypeError is caused by the extra kwarg.
+    """
+    try:
+        return await _connect_server(name, config, profile_home=profile_home)
+    except TypeError as exc:
+        if _is_profile_kwarg_type_error(exc):
+            return await _connect_server(name, config)
+        raise
 
 
 # ---------------------------------------------------------------------------
 # Handler / check-fn factories
 # ---------------------------------------------------------------------------
 
-def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
+def _make_tool_handler(
+    server_name: str,
+    tool_name: str,
+    tool_timeout: float,
+    profile_home: Optional[Any] = None,
+):
     """Return a sync handler that calls an MCP tool via the background loop.
 
     The handler conforms to the registry's dispatch interface:
@@ -2478,6 +2728,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     """
 
     def _handler(args: dict, **kwargs) -> str:
+        effective_profile = _call_profile_home(profile_home)
         # Circuit breaker: if this server has failed too many times
         # consecutively, short-circuit with a clear message so the model
         # stops retrying and uses alternative approaches (#10447).
@@ -2488,15 +2739,16 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         # failure the error paths below bump the count again, which
         # re-stamps the open-time via _bump_server_error (re-arming
         # the cooldown).
-        if _server_error_counts.get(server_name, 0) >= _CIRCUIT_BREAKER_THRESHOLD:
-            opened_at = _server_breaker_opened_at.get(server_name, 0.0)
+        breaker_key = _breaker_key(server_name, effective_profile)
+        if _server_error_counts.get(breaker_key, 0) >= _CIRCUIT_BREAKER_THRESHOLD:
+            opened_at = _server_breaker_opened_at.get(breaker_key, 0.0)
             age = time.monotonic() - opened_at
             if age < _CIRCUIT_BREAKER_COOLDOWN_SEC:
                 remaining = max(1, int(_CIRCUIT_BREAKER_COOLDOWN_SEC - age))
                 return json.dumps({
                     "error": (
                         f"MCP server '{server_name}' is unreachable after "
-                        f"{_server_error_counts[server_name]} consecutive "
+                        f"{_server_error_counts[breaker_key]} consecutive "
                         f"failures. Auto-retry available in ~{remaining}s. "
                         f"Do NOT retry this tool yet — use alternative "
                         f"approaches or ask the user to check the MCP server."
@@ -2505,9 +2757,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # Cooldown elapsed → fall through as a half-open probe.
 
         with _lock:
-            server = _servers.get(server_name)
+            server = _get_server(server_name, effective_profile)
         if not server or not server.session:
-            _bump_server_error(server_name)
+            _bump_server_error(server_name, effective_profile)
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
             }, ensure_ascii=False)
@@ -2571,11 +2823,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             try:
                 parsed = json.loads(result)
                 if "error" in parsed:
-                    _bump_server_error(server_name)
+                    _bump_server_error(server_name, effective_profile)
                 else:
-                    _reset_server_error(server_name)  # success — reset
+                    _reset_server_error(server_name, effective_profile)  # success — reset
             except (json.JSONDecodeError, TypeError):
-                _reset_server_error(server_name)  # non-JSON = success
+                _reset_server_error(server_name, effective_profile)  # non-JSON = success
             return result
         except InterruptedError:
             return _interrupted_call_result()
@@ -2586,6 +2838,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             recovered = _handle_auth_error_and_retry(
                 server_name, exc, _call_once,
                 f"tools/call {tool_name}",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
@@ -2596,11 +2849,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             recovered = _handle_session_expired_and_retry(
                 server_name, exc, _call_once,
                 f"tools/call {tool_name}",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
 
-            _bump_server_error(server_name)
+            _bump_server_error(server_name, effective_profile)
             logger.error(
                 "MCP tool %s/%s call failed: %s",
                 server_name, tool_name, exc,
@@ -2614,12 +2868,17 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     return _handler
 
 
-def _make_list_resources_handler(server_name: str, tool_timeout: float):
+def _make_list_resources_handler(
+    server_name: str,
+    tool_timeout: float,
+    profile_home: Optional[Any] = None,
+):
     """Return a sync handler that lists resources from an MCP server."""
 
     def _handler(args: dict, **kwargs) -> str:
+        effective_profile = _call_profile_home(profile_home)
         with _lock:
-            server = _servers.get(server_name)
+            server = _get_server(server_name, effective_profile)
         if not server or not server.session:
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
@@ -2652,11 +2911,13 @@ def _make_list_resources_handler(server_name: str, tool_timeout: float):
         except Exception as exc:
             recovered = _handle_auth_error_and_retry(
                 server_name, exc, _call_once, "resources/list",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
             recovered = _handle_session_expired_and_retry(
                 server_name, exc, _call_once, "resources/list",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
@@ -2672,14 +2933,19 @@ def _make_list_resources_handler(server_name: str, tool_timeout: float):
     return _handler
 
 
-def _make_read_resource_handler(server_name: str, tool_timeout: float):
+def _make_read_resource_handler(
+    server_name: str,
+    tool_timeout: float,
+    profile_home: Optional[Any] = None,
+):
     """Return a sync handler that reads a resource by URI from an MCP server."""
 
     def _handler(args: dict, **kwargs) -> str:
         from tools.registry import tool_error
 
+        effective_profile = _call_profile_home(profile_home)
         with _lock:
-            server = _servers.get(server_name)
+            server = _get_server(server_name, effective_profile)
         if not server or not server.session:
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
@@ -2712,11 +2978,13 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
         except Exception as exc:
             recovered = _handle_auth_error_and_retry(
                 server_name, exc, _call_once, "resources/read",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
             recovered = _handle_session_expired_and_retry(
                 server_name, exc, _call_once, "resources/read",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
@@ -2732,12 +3000,17 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
     return _handler
 
 
-def _make_list_prompts_handler(server_name: str, tool_timeout: float):
+def _make_list_prompts_handler(
+    server_name: str,
+    tool_timeout: float,
+    profile_home: Optional[Any] = None,
+):
     """Return a sync handler that lists prompts from an MCP server."""
 
     def _handler(args: dict, **kwargs) -> str:
+        effective_profile = _call_profile_home(profile_home)
         with _lock:
-            server = _servers.get(server_name)
+            server = _get_server(server_name, effective_profile)
         if not server or not server.session:
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
@@ -2775,11 +3048,13 @@ def _make_list_prompts_handler(server_name: str, tool_timeout: float):
         except Exception as exc:
             recovered = _handle_auth_error_and_retry(
                 server_name, exc, _call_once, "prompts/list",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
             recovered = _handle_session_expired_and_retry(
                 server_name, exc, _call_once, "prompts/list",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
@@ -2795,14 +3070,19 @@ def _make_list_prompts_handler(server_name: str, tool_timeout: float):
     return _handler
 
 
-def _make_get_prompt_handler(server_name: str, tool_timeout: float):
+def _make_get_prompt_handler(
+    server_name: str,
+    tool_timeout: float,
+    profile_home: Optional[Any] = None,
+):
     """Return a sync handler that gets a prompt by name from an MCP server."""
 
     def _handler(args: dict, **kwargs) -> str:
         from tools.registry import tool_error
 
+        effective_profile = _call_profile_home(profile_home)
         with _lock:
-            server = _servers.get(server_name)
+            server = _get_server(server_name, effective_profile)
         if not server or not server.session:
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
@@ -2846,11 +3126,13 @@ def _make_get_prompt_handler(server_name: str, tool_timeout: float):
         except Exception as exc:
             recovered = _handle_auth_error_and_retry(
                 server_name, exc, _call_once, "prompts/get",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
             recovered = _handle_session_expired_and_retry(
                 server_name, exc, _call_once, "prompts/get",
+                profile_home=effective_profile,
             )
             if recovered is not None:
                 return recovered
@@ -2866,12 +3148,12 @@ def _make_get_prompt_handler(server_name: str, tool_timeout: float):
     return _handler
 
 
-def _make_check_fn(server_name: str):
+def _make_check_fn(server_name: str, profile_home: Optional[Any] = None):
     """Return a check function that verifies the MCP connection is alive."""
 
     def _check() -> bool:
         with _lock:
-            server = _servers.get(server_name)
+            server = _get_server(server_name, _call_profile_home(profile_home))
         return server is not None and server.session is not None
 
     return _check
@@ -3230,7 +3512,12 @@ def _existing_tool_names() -> List[str]:
     return names
 
 
-def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> List[str]:
+def _register_server_tools(
+    name: str,
+    server: MCPServerTask,
+    config: dict,
+    profile_home: Optional[Any] = None,
+) -> List[str]:
     """Register tools from an already-connected server into the registry.
 
     Handles include/exclude filtering and utility tools. Toolset resolution
@@ -3289,8 +3576,11 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
             name=tool_name_prefixed,
             toolset=toolset_name,
             schema=schema,
-            handler=_make_tool_handler(name, mcp_tool.name, server.tool_timeout),
-            check_fn=_make_check_fn(name),
+            handler=_make_tool_handler(
+                name, mcp_tool.name, server.tool_timeout,
+                profile_home=profile_home,
+            ),
+            check_fn=_make_check_fn(name, profile_home=profile_home),
             is_async=False,
             description=schema["description"],
         )
@@ -3305,11 +3595,13 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
         "list_prompts": _make_list_prompts_handler,
         "get_prompt": _make_get_prompt_handler,
     }
-    check_fn = _make_check_fn(name)
+    check_fn = _make_check_fn(name, profile_home=profile_home)
     for entry in _select_utility_schemas(name, server, config):
         schema = entry["schema"]
         handler_key = entry["handler_key"]
-        handler = _handler_factories[handler_key](name, server.tool_timeout)
+        handler = _handler_factories[handler_key](
+            name, server.tool_timeout, profile_home=profile_home,
+        )
         util_name = schema["name"]
 
         # Same collision guard for utility tools.
@@ -3340,20 +3632,29 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
     return registered_names
 
 
-async def _discover_and_register_server(name: str, config: dict) -> List[str]:
+async def _discover_and_register_server(
+    name: str,
+    config: dict,
+    profile_home: Optional[Any] = None,
+) -> List[str]:
     """Connect to a single MCP server, discover tools, and register them.
 
     Returns list of registered tool names.
     """
     connect_timeout = config.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT)
+    effective_profile = _normalize_profile_home(profile_home)
     server = await asyncio.wait_for(
-        _connect_server(name, config),
+        _connect_server_for_profile(name, config, effective_profile),
         timeout=connect_timeout,
     )
+    if isinstance(server, MCPServerTask) and server.profile_home is None:
+        server.profile_home = effective_profile
     with _lock:
-        _servers[name] = server
+        _set_server(name, server, effective_profile)
 
-    registered_names = _register_server_tools(name, server, config)
+    registered_names = _register_server_tools(
+        name, server, config, profile_home=effective_profile,
+    )
     server._registered_tool_names = list(registered_names)
 
     transport_type = "HTTP" if "url" in config else "stdio"
@@ -3369,14 +3670,20 @@ async def _discover_and_register_server(name: str, config: dict) -> List[str]:
 # Public API
 # ---------------------------------------------------------------------------
 
-def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
+def register_mcp_servers(
+    servers: Dict[str, dict],
+    profile_home: Optional[Any] = None,
+) -> List[str]:
     """Connect to explicit MCP servers and register their tools.
 
-    Idempotent for already-connected server names. Servers with
-    ``enabled: false`` are skipped without disconnecting existing sessions.
+    Idempotent for already-connected server names in the same profile.
+    Servers with ``enabled: false`` are skipped without disconnecting existing
+    sessions. ``profile_home`` scopes connections/credentials/OAuth storage to
+    a specific profile (defaults to the current call context's home).
 
     Args:
         servers: Mapping of ``{server_name: server_config}``.
+        profile_home: Optional profile home path for isolation.
 
     Returns:
         List of all currently registered MCP tool names.
@@ -3389,13 +3696,16 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
         logger.debug("No explicit MCP servers provided")
         return []
 
+    effective_profile = _normalize_profile_home(profile_home)
+
     # Only attempt servers that aren't already connected and are enabled
     # (enabled: false skips the server entirely without removing its config)
     with _lock:
         new_servers = {
             k: v
             for k, v in servers.items()
-            if k not in _servers and _parse_boolish(v.get("enabled", True), default=True)
+            if _get_server(k, effective_profile) is None
+            and _parse_boolish(v.get("enabled", True), default=True)
         }
         # Track which servers opt-in to parallel tool calls (idempotent).
         for srv_name, srv_cfg in servers.items():
@@ -3412,7 +3722,14 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
 
     async def _discover_one(name: str, cfg: dict) -> List[str]:
         """Connect to a single server and return its registered tool names."""
-        return await _discover_and_register_server(name, cfg)
+        try:
+            return await _discover_and_register_server(
+                name, cfg, profile_home=effective_profile,
+            )
+        except TypeError as exc:
+            if _is_profile_kwarg_type_error(exc):
+                return await _discover_and_register_server(name, cfg)
+            raise
 
     async def _discover_all():
         server_names = list(new_servers.keys())
@@ -3449,9 +3766,12 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
 
     # Log a summary so ACP callers get visibility into what was registered.
     with _lock:
-        connected = [n for n in new_servers if n in _servers]
+        connected = [
+            n for n in new_servers
+            if _get_server(n, effective_profile) is not None
+        ]
         new_tool_count = sum(
-            len(getattr(_servers[n], "_registered_tool_names", []))
+            len(getattr(_get_server(n, effective_profile), "_registered_tool_names", []))
             for n in connected
         )
     failed = len(new_servers) - len(connected)
@@ -3464,7 +3784,7 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
     return _existing_tool_names()
 
 
-def discover_mcp_tools() -> List[str]:
+def discover_mcp_tools(profile_home: Optional[Any] = None) -> List[str]:
     """Entry point: load config, connect to MCP servers, register tools.
 
     Called from ``model_tools`` after ``discover_builtin_tools()``. Safe to call even when
@@ -3485,21 +3805,26 @@ def discover_mcp_tools() -> List[str]:
         logger.debug("No MCP servers configured")
         return []
 
+    effective_profile = _normalize_profile_home(profile_home)
     with _lock:
         new_server_names = [
             name
             for name, cfg in servers.items()
-            if name not in _servers and _parse_boolish(cfg.get("enabled", True), default=True)
+            if _get_server(name, effective_profile) is None
+            and _parse_boolish(cfg.get("enabled", True), default=True)
         ]
 
-    tool_names = register_mcp_servers(servers)
+    tool_names = register_mcp_servers(servers, profile_home=effective_profile)
     if not new_server_names:
         return tool_names
 
     with _lock:
-        connected_server_names = [name for name in new_server_names if name in _servers]
+        connected_server_names = [
+            name for name in new_server_names
+            if _get_server(name, effective_profile) is not None
+        ]
         new_tool_count = sum(
-            len(getattr(_servers[name], "_registered_tool_names", []))
+            len(getattr(_get_server(name, effective_profile), "_registered_tool_names", []))
             for name in connected_server_names
         )
 
@@ -3545,7 +3870,9 @@ def get_mcp_status() -> List[dict]:
         return result
 
     with _lock:
-        active_servers = dict(_servers)
+        active_servers = {
+            name: _get_server(name) for name in configured
+        }
 
     for name, cfg in configured.items():
         transport = cfg.get("transport", "http") if "url" in cfg else "stdio"
@@ -3600,13 +3927,17 @@ def probe_mcp_server_tools() -> Dict[str, List[tuple]]:
 
     result: Dict[str, List[tuple]] = {}
     probed_servers: List[MCPServerTask] = []
+    effective_profile = _normalize_profile_home(None)
 
     async def _probe_all():
         names = list(enabled.keys())
         coros = []
         for name, cfg in enabled.items():
             ct = cfg.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT)
-            coros.append(asyncio.wait_for(_connect_server(name, cfg), timeout=ct))
+            coros.append(asyncio.wait_for(
+                _connect_server_for_profile(name, cfg, effective_profile),
+                timeout=ct,
+            ))
 
         outcomes = await asyncio.gather(*coros, return_exceptions=True)
 
@@ -3637,19 +3968,45 @@ def probe_mcp_server_tools() -> Dict[str, List[tuple]]:
     return result
 
 
-def shutdown_mcp_servers():
-    """Close all MCP server connections and stop the background loop.
+def shutdown_mcp_servers(profile_home: Optional[Any] = None):
+    """Close MCP server connections and stop the background loop.
+
+    With ``profile_home`` only connections belonging to that profile are
+    closed; the shared background loop stays alive while other profiles still
+    have connected servers. With ``profile_home=None`` (legacy callers) all
+    connections are closed and the loop is stopped.
 
     Each server Task is signalled to exit its ``async with`` block so that
     the anyio cancel-scope cleanup happens in the same Task that opened it.
     All servers are shut down in parallel via ``asyncio.gather``.
     """
-    with _lock:
-        servers_snapshot = list(_servers.values())
+    shutdown_all = profile_home is None
+    remove_keys: list = []
+    servers_snapshot: list[MCPServerTask] = []
 
-    # Fast path: nothing to shut down.
+    with _lock:
+        if shutdown_all:
+            servers_snapshot = list(_servers.values())
+            remove_keys = list(_servers.keys())
+        else:
+            target = _normalize_profile_home(profile_home)
+            for key, server in _servers.items():
+                if isinstance(key, tuple):
+                    matches = key[0] == target
+                else:
+                    ph = getattr(server, "profile_home", None)
+                    matches = (
+                        ph is not None
+                        and _normalize_profile_home(ph) == target
+                    )
+                if matches:
+                    remove_keys.append(key)
+                    servers_snapshot.append(server)
+
+    # Fast path: nothing to shut down for this profile.
     if not servers_snapshot:
-        _stop_mcp_loop()
+        if shutdown_all:
+            _stop_mcp_loop()
         return
 
     async def _shutdown():
@@ -3663,7 +4020,14 @@ def shutdown_mcp_servers():
                     "Error closing MCP server '%s': %s", server.name, result,
                 )
         with _lock:
-            _servers.clear()
+            if shutdown_all:
+                _servers.clear()
+            else:
+                for key in remove_keys:
+                    if isinstance(_servers, _ServerRegistry):
+                        dict.pop(_servers, key, None)
+                    else:
+                        _servers.pop(key, None)
 
     with _lock:
         loop = _mcp_loop
@@ -3680,7 +4044,13 @@ def shutdown_mcp_servers():
             except Exception as exc:
                 logger.debug("Error during MCP shutdown: %s", exc)
 
-    _stop_mcp_loop()
+    if shutdown_all:
+        _stop_mcp_loop()
+    else:
+        with _lock:
+            still_connected = bool(_servers)
+        if not still_connected:
+            _stop_mcp_loop()
 
 
 def _kill_orphaned_mcp_children(include_active: bool = False) -> None:
@@ -3759,7 +4129,7 @@ def _kill_orphaned_mcp_children(include_active: bool = False) -> None:
     _sigkill = getattr(_signal, "SIGKILL", _signal.SIGTERM)
     # ``os.kill(pid, 0)`` is NOT a no-op on Windows. Use the cross-platform
     # existence check before escalating to SIGKILL.
-    from gateway.status import _pid_exists
+    from intellect_platform.status import _pid_exists
     for pid, server_name in pids.items():
         if not _pid_exists(pid):
             continue  # Good — exited after SIGTERM
