@@ -1,4 +1,4 @@
-=== Stage A TK-03 插件清单 2.0/准入 (2026-12-21T16:59:35Z) ===
+=== Stage A TK-03 插件清单 2.0/准入 (2026-12-21T22:05:57Z) ===
 --- 基线 ---
 plugin_host_parse_manifest_available= True
 CHECK tk03_legacy_plugin_parse_present=PASS

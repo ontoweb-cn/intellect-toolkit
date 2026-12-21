@@ -1,4 +1,4 @@
-=== Stage B TK-02 结果治理/预算 (2026-12-21T16:59:30Z) ===
+=== Stage B TK-02 结果治理/预算 (2026-12-21T22:05:51Z) ===
 --- 基线：既有结果/预算基础 ---
 8:  ``session_budget`` / ``chat_budget`` / ``mcp_cost_cap`` 与未知成本保守计入；
 36:# T-C5: MCP tools (`mcp_<server>_<tool>`) get a tight per-result gate so a

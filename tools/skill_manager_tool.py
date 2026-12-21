@@ -844,7 +844,7 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
 
 def skill_manage(
     action: str,
-    name: str,
+    name: str = "",
     content: str = None,
     category: str = None,
     file_path: str = None,
@@ -860,6 +860,15 @@ def skill_manage(
 
     Returns JSON string with results.
     """
+    if action in {"hub_verify", "verify_hub"}:
+        from tools.skills_hub import verify_hub_skills
+        out = verify_hub_skills(None if not name else [name])
+        return json.dumps({"success": bool(out.get("ok")), **out}, ensure_ascii=False)
+    if action in {"hub_status", "hub_list"}:
+        from tools.skills_hub import hub_status_report
+        out = hub_status_report()
+        return json.dumps({"success": bool(out.get("ok")), **out}, ensure_ascii=False)
+
     lock_guard_actions = {"edit", "patch", "delete", "write_file", "remove_file"}
     resolved_actor = resolve_skill_actor(actor)
     if action in lock_guard_actions:
@@ -1007,7 +1016,7 @@ SKILL_MANAGE_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["create", "patch", "edit", "delete", "write_file", "remove_file", "create_dir", "lock", "unlock"],
+                "enum": ["create", "patch", "edit", "delete", "write_file", "remove_file", "create_dir", "lock", "unlock", "hub_verify", "hub_status"],
                 "description": "The action to perform."
             },
             "actor": {

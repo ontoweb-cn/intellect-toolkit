@@ -1,0 +1,13 @@
+=== Stage C TC-TK-TK08-01 lock/hash/source/verify (2026-12-21T18:10:15Z) ===
+INTELLECT_HOME=/var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T//e2e-hermes-toolkit-stage-c-20261222-c01-RlSu5b
+--- 基线：v1 lock 可读 ---
+CHECK c01_v1_lock_baseline=PASS
+--- 目标能力检查 ---
+Traceback (most recent call last):
+  File "<stdin>", line 5, in <module>
+AssertionError: expected lock v2 default, got 1
+CHECK c01_lock_v2_schema=FAIL
+CHECK c01_source_hash_tier_validation=FAIL
+CHECK c01_readonly_verify_api=FAIL
+CHECK c01_tamper_detection=FAIL
+CHECK c01_verify_no_raw_network=FAIL

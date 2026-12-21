@@ -1,4 +1,4 @@
-=== Stage B TK-07 MCP 协议加固 (2026-12-21T16:59:30Z) ===
+=== Stage B TK-07 MCP 协议加固 (2026-12-21T22:05:52Z) ===
 --- 基线：Stage A 协议/上下文 ---
 CHECK tk07_initialize_protocol_baseline=PASS
 CHECK tk07_context_baseline=PASS

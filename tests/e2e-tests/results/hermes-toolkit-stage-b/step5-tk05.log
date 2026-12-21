@@ -1,4 +1,4 @@
-=== Stage B TK-05 PluginContext/能力守卫 (2026-12-21T16:59:30Z) ===
+=== Stage B TK-05 PluginContext/能力守卫 (2026-12-21T22:05:52Z) ===
 --- 基线 ---
 CHECK tk05_plugin_context_baseline=PASS
 CHECK tk05_host_capability_baseline=PASS

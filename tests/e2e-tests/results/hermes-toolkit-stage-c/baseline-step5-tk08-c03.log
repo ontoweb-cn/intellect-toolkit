@@ -1,0 +1,10 @@
+=== Stage C TC-TK-TK08-03 profile isolation/concurrency/SSRF (2026-12-21T18:10:16Z) ===
+INTELLECT_HOME=/var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T//e2e-hermes-toolkit-stage-c-20261222-c03-UBLCg2
+--- 基线：当前动态路径入口（skills_tool/skill_usage） ---
+CHECK c03_dynamic_skills_dir_baseline=PASS
+--- 目标能力检查 ---
+CHECK c03_dynamic_profile_paths=FAIL
+CHECK c03_profile_resolver_exists=FAIL
+CHECK c03_profile_file_lock_exists=FAIL
+CHECK c03_ssrf_unified_guard=FAIL
+CHECK c03_path_escape_guard_baseline=PASS

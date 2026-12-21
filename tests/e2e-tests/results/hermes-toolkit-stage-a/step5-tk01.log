@@ -1,4 +1,4 @@
-=== Stage A TK-01 元数据/上下文 (2026-12-21T16:59:30Z) ===
+=== Stage A TK-01 元数据/上下文 (2026-12-21T22:05:52Z) ===
 --- 基线：工具数量/旧测试 ---
 INFO add_decision: Id::<PubGrubPackage>(0) @ 0a0.dev0 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(1) @ 0.8.20 without checking dependencies    
@@ -77,8 +77,9 @@ INFO add_decision: Id::<PubGrubPackage>(73) @ 3.12 without checking dependencies
 INFO add_decision: Id::<PubGrubPackage>(74) @ 3.12 without checking dependencies    
 registered_tools= 75
 CHECK tk01_tool_count_baseline_75=PASS
-...s..................................................                   [100%]
-53 passed, 1 skipped in 3.27s
+...s.................................................................... [ 92%]
+......                                                                   [100%]
+77 passed, 1 skipped in 3.96s
 CHECK tk01_existing_tests=PASS
 --- 目标能力检查 ---
 CHECK tk01_metadata_fields_in_registry=PASS

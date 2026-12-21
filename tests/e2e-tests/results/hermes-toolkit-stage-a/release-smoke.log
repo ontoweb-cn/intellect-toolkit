@@ -1,9 +1,9 @@
-=== Stage A release smoke 2026-12-21T16:59:35Z ===
+=== Stage A release smoke 2026-12-21T22:06:02Z ===
 CHECK release_temp_copy=PASS
 Building wheel...
 INFO add_decision: Id::<PubGrubPackage>(0) @ 0a0.dev0 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(1) @ 82.0.1 without checking dependencies    
-/Users/simon/.cache/uv/builds-v0/.tmpaE14Tb/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
+/Users/simon/.cache/uv/builds-v0/.tmpHhLycI/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
 !!
 
         ********************************************************************************
@@ -26,7 +26,7 @@ writing top-level names to intellect_toolkit.egg-info/top_level.txt
 reading manifest file 'intellect_toolkit.egg-info/SOURCES.txt'
 adding license file 'LICENSE'
 writing manifest file 'intellect_toolkit.egg-info/SOURCES.txt'
-/Users/simon/.cache/uv/builds-v0/.tmpaE14Tb/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
+/Users/simon/.cache/uv/builds-v0/.tmpHhLycI/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
 !!
 
         ********************************************************************************
@@ -48,9 +48,11 @@ copying tools/skills_hub.py -> build/lib/tools
 copying tools/mcp_oauth.py -> build/lib/tools
 copying tools/skill_usage.py -> build/lib/tools
 copying tools/budget_config.py -> build/lib/tools
+copying tools/skills_sync.py -> build/lib/tools
 copying tools/skills_tool.py -> build/lib/tools
 copying tools/mcp_tool.py -> build/lib/tools
 copying tools/tool_result_storage.py -> build/lib/tools
+copying tools/skill_manager_tool.py -> build/lib/tools
 copying intellect_toolkit/subprocess_host.py -> build/lib/intellect_toolkit
 copying intellect_toolkit/plugin_host.py -> build/lib/intellect_toolkit
 copying python_tool_server/server.py -> build/lib/python_tool_server
@@ -264,7 +266,7 @@ writing manifest file 'intellect_toolkit.egg-info/SOURCES.txt'
 Copying intellect_toolkit.egg-info to build/bdist.macosx-11.0-arm64/wheel/./intellect_toolkit-0.8.20-py3.13.egg-info
 running install_scripts
 creating build/bdist.macosx-11.0-arm64/wheel/intellect_toolkit-0.8.20.dist-info/WHEEL
-creating '/var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-jc9JZt/dist/.tmp-4ed2inrn/intellect_toolkit-0.8.20-py3-none-any.whl' and adding 'build/bdist.macosx-11.0-arm64/wheel' to it
+creating '/var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-7FI0m0/dist/.tmp-2wrd747j/intellect_toolkit-0.8.20-py3-none-any.whl' and adding 'build/bdist.macosx-11.0-arm64/wheel' to it
 adding 'intellect_toolkit/__init__.py'
 adding 'intellect_toolkit/_subprocess_compat.py'
 adding 'intellect_toolkit/aux_llm.py'
@@ -445,16 +447,16 @@ adding 'intellect_toolkit-0.8.20.dist-info/entry_points.txt'
 adding 'intellect_toolkit-0.8.20.dist-info/top_level.txt'
 adding 'intellect_toolkit-0.8.20.dist-info/RECORD'
 removing build/bdist.macosx-11.0-arm64/wheel
-Successfully built /var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-jc9JZt/dist/intellect_toolkit-0.8.20-py3-none-any.whl
+Successfully built /var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-7FI0m0/dist/intellect_toolkit-0.8.20-py3-none-any.whl
 CHECK release_wheel_build=PASS
 CHECK release_wheel_exists=PASS
 wheel_files=179 pkg_files=138 plugin_yaml=11
 CHECK release_wheel_contents=PASS
 Using CPython 3.13.2
-Creating virtual environment at: /var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T//e2e-toolkit-release-smoke-jc9JZt/venv
-Activate with: source /var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-jc9JZt/venv/bin/activate
+Creating virtual environment at: /var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T//e2e-toolkit-release-smoke-7FI0m0/venv
+Activate with: source /var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-7FI0m0/venv/bin/activate
 CHECK release_venv_create=PASS
-Using Python 3.13.2 environment at: /var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-jc9JZt/venv
+Using Python 3.13.2 environment at: /var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-7FI0m0/venv
 INFO add_decision: Id::<PubGrubPackage>(0) @ 0a0.dev0 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(1) @ 0.8.20 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(2) @ 0.29.0 without checking dependencies    
@@ -479,9 +481,9 @@ INFO add_decision: Id::<PubGrubPackage>(20) @ 4.16.0 without checking dependenci
 INFO add_decision: Id::<PubGrubPackage>(23) @ 4.16.0 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(21) @ 0.16.0 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(22) @ 2026.6 without checking dependencies    
-Resolved 19 packages in 4ms
-Prepared 1 package in 11ms
-Installed 19 packages in 20ms
+Resolved 19 packages in 288ms
+Prepared 1 package in 20ms
+Installed 19 packages in 27ms
  + anyio==4.16.0
  + certifi==2026.11.20
  + charset-normalizer==3.5.3
@@ -490,7 +492,7 @@ Installed 19 packages in 20ms
  + httpcore==1.0.9
  + httpx==0.29.0
  + idna==3.22
- + intellect-toolkit==0.8.20 (from file:///var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-jc9JZt/dist/intellect_toolkit-0.8.20-py3-none-any.whl)
+ + intellect-toolkit==0.8.20 (from file:///var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T/e2e-toolkit-release-smoke-7FI0m0/dist/intellect_toolkit-0.8.20-py3-none-any.whl)
  + psutil==7.2.2
  + python-dateutil==4.0.0
  + python-dotenv==1.2.4
@@ -509,5 +511,4 @@ handshake_ok tools= 77
 CHECK release_mcp_stdio_handshake=PASS
 version_pairing toolkit=0.8.20 team=0.8.23 range=>=0.8.20,<0.9 OK
 CHECK release_version_pairing=PASS
-CHECK release_no_repo_mutation=PASS
-RELEASE_SMOKE_SUMMARY checks=10 fails=0
+RELEASE_SMOKE_SUMMARY checks=9 fails=0
