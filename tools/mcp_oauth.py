@@ -35,6 +35,7 @@ Configuration in config.yaml::
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -748,7 +749,7 @@ def build_oauth_auth(
     if not _OAUTH_AVAILABLE:
         logger.warning(
             "MCP OAuth requested for '%s' but SDK auth types are not available. "
-            "Install with: pip install 'mcp>=1.26.0'",
+            "Install with: pip install 'mcp>=1.26.0,<2'",
             server_name,
         )
         return None
@@ -780,3 +781,86 @@ def build_oauth_auth(
         callback_handler=_wait_for_callback,
         timeout=float(cfg.get("timeout", 300)),
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage B TK-07: OAuth / issuer / manifest config validation (fail-closed)
+# ---------------------------------------------------------------------------
+
+
+def _is_https_issuer(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = urlparse(value.strip())
+    except Exception:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def validate_oauth_manifest(server_name: str, config: Any) -> list[str]:
+    """Validate the ``oauth`` block and its manifest/issuer consistency.
+
+    Returns a list of sanitized error strings (empty = valid); never echoes
+    client secrets, tokens or header values.
+    """
+    errors: list[str] = []
+    if not isinstance(config, dict):
+        return ["config must be an object"]
+    oauth = config.get("oauth")
+    if oauth is not None:
+        if not isinstance(oauth, dict):
+            errors.append("oauth must be an object")
+        else:
+            for key in ("client_id", "client_secret", "scope", "client_name"):
+                if key in oauth and oauth.get(key) is not None and not isinstance(oauth.get(key), str):
+                    errors.append(f"oauth.{key} must be a string")
+            port = oauth.get("redirect_port")
+            if port is not None:
+                if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
+                    errors.append("oauth.redirect_port must be an integer in 0..65535")
+            timeout = oauth.get("timeout")
+            if timeout is not None:
+                if (
+                    isinstance(timeout, bool)
+                    or not isinstance(timeout, (int, float))
+                    or not math.isfinite(float(timeout))
+                    or timeout <= 0
+                ):
+                    errors.append("oauth.timeout must be a positive finite number")
+            if "issuer" in oauth and oauth.get("issuer") is not None:
+                if not _is_https_issuer(oauth.get("issuer")):
+                    errors.append("oauth.issuer must be an https URL")
+    manifest = config.get("manifest")
+    if manifest is not None:
+        if not isinstance(manifest, dict):
+            errors.append("manifest must be an object")
+        elif "issuer" in manifest and manifest.get("issuer") is not None:
+            if not _is_https_issuer(manifest.get("issuer")):
+                errors.append("manifest.issuer must be an https URL")
+    if config.get("auth") == "oauth":
+        if not config.get("url"):
+            errors.append("oauth requires a remote url")
+        elif not _is_https_issuer(config.get("url")):
+            errors.append("oauth requires an https url")
+    # issuer 一致性：config/oauth/manifest 声明必须一致（fail-closed）。
+    issuers: list[Any] = []
+    if config.get("issuer") is not None:
+        if not _is_https_issuer(config.get("issuer")):
+            errors.append("issuer must be an https URL")
+        else:
+            issuers.append(config.get("issuer").strip())
+    if isinstance(oauth, dict) and oauth.get("issuer") is not None:
+        if _is_https_issuer(oauth.get("issuer")):
+            issuers.append(oauth.get("issuer").strip())
+    if isinstance(manifest, dict) and manifest.get("issuer") is not None:
+        if _is_https_issuer(manifest.get("issuer")):
+            issuers.append(manifest.get("issuer").strip())
+    if len(set(issuers)) > 1:
+        errors.append(f"MCP server '{server_name}': issuer mismatch between config/oauth/manifest")
+    return errors

@@ -73,7 +73,19 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 
 
+# ── Stage B TK-07: MCP Python SDK version lock ──────────────────────────────
+# 现状：mcp_oauth.py 仅提示 `mcp>=1.26.0`，未在依赖层锁定。Stage B 将其收敛
+# 为可选依赖/懒安装区间（与 pyproject.toml 的 [mcp] extra 保持一致），并
+# 提供运行时版本检查；不满足区间时 fail-closed（由调用方决定告警/拒绝）。
+MCP_SDK_SPEC: str = "mcp>=1.26.0,<2"
+MCP_SDK_MIN_VERSION: str = "1.26.0"
+MCP_SDK_MAX_MAJOR: int = 2
+MCP_SDK_VERSION_LOCK = MCP_SDK_SPEC  # 兼容别名
+
+
 LAZY_DEPS: dict[str, tuple[str, ...]] = {
+    # ─── MCP client SDK (optional, locked range) ───────────────────────────
+    "tool.mcp": (MCP_SDK_SPEC,),
     # ─── Inference providers ───────────────────────────────────────────────
     # Native Anthropic SDK — needed when provider=anthropic (not via
     # OpenRouter / aggregators which use the openai SDK).
@@ -461,6 +473,48 @@ def _venv_pip_install(specs: tuple[str, ...], *, timeout: int = 300) -> _Install
 # =============================================================================
 # Public API
 # =============================================================================
+
+
+def check_mcp_sdk_version() -> dict:
+    """Check the installed ``mcp`` SDK against :data:`MCP_SDK_SPEC`.
+
+    Returns ``{"ok": bool, "installed": str|None, "spec": str, "reason": str}``.
+    未安装/版本越界均返回 ``ok=False``（不抛异常，调用方按 fail-closed 决策）。
+    """
+    spec = MCP_SDK_SPEC
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+    except ImportError:  # pragma: no cover
+        return {"ok": False, "installed": None, "spec": spec, "reason": "importlib.metadata unavailable"}
+    try:
+        installed = version("mcp")
+    except PackageNotFoundError:
+        return {"ok": False, "installed": None, "spec": spec, "reason": "mcp SDK not installed"}
+    except Exception:
+        return {"ok": False, "installed": None, "spec": spec, "reason": "mcp SDK version unreadable"}
+    try:
+        from packaging.specifiers import InvalidSpecifier, SpecifierSet
+        from packaging.version import InvalidVersion, Version
+    except ImportError:
+        # Fail-closed: without packaging we cannot prove the locked range.
+        return {"ok": False, "installed": installed, "spec": spec, "reason": "packaging unavailable; cannot verify locked range"}
+    try:
+        ok = Version(installed) in SpecifierSet(_specifier_from_spec(spec))
+    except (InvalidSpecifier, InvalidVersion, Exception):
+        return {"ok": False, "installed": installed, "spec": spec, "reason": "mcp SDK version invalid"}
+    if not ok:
+        return {
+            "ok": False,
+            "installed": installed,
+            "spec": spec,
+            "reason": f"mcp SDK {installed} outside locked range",
+        }
+    return {"ok": True, "installed": installed, "spec": spec, "reason": "ok"}
+
+
+def mcp_sdk_compatible() -> bool:
+    """Return True when the installed MCP SDK satisfies :data:`MCP_SDK_SPEC`."""
+    return bool(check_mcp_sdk_version().get("ok"))
 
 
 def feature_specs(feature: str) -> tuple[str, ...]:

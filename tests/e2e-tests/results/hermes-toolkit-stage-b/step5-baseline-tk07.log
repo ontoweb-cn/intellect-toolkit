@@ -1,0 +1,19 @@
+=== Stage B TK-07 MCP 协议加固 (2026-12-21T15:22:21Z) ===
+--- 基线：Stage A 协议/上下文 ---
+CHECK tk07_initialize_protocol_baseline=PASS
+CHECK tk07_context_baseline=PASS
+--- 目标能力检查 ---
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk07_fail_closed_mode_exists=FAIL
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk07_progress_cancel_support_exists=FAIL
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk07_client_sdk_version_locked=FAIL
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk07_client_governance_exists=FAIL

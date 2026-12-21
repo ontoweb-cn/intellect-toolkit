@@ -241,6 +241,22 @@ try:
 except ImportError:
     logger.debug("mcp package not installed -- MCP tool support disabled")
 
+# Stage B TK-07: fail-closed SDK version lock before using MCP client classes.
+if _MCP_AVAILABLE:
+    try:
+        from tools.lazy_deps import check_mcp_sdk_version
+
+        _mcp_sdk_info = check_mcp_sdk_version()
+        if not _mcp_sdk_info.get("ok"):
+            logger.error(
+                "MCP SDK rejected by version lock (%s); MCP support disabled",
+                _mcp_sdk_info.get("reason", "unknown"),
+            )
+            _MCP_AVAILABLE = False
+    except Exception as exc:  # noqa: BLE001
+        logger.error("MCP SDK version check failed; MCP support disabled: %s", type(exc).__name__)
+        _MCP_AVAILABLE = False
+
 
 def _check_message_handler_support() -> bool:
     """Check if ClientSession accepts ``message_handler`` kwarg.
@@ -384,6 +400,529 @@ def _exc_str(exc: BaseException) -> str:
     """
     text = str(exc).strip()
     return text if text else repr(exc)
+
+
+# ---------------------------------------------------------------------------
+# Stage B TK-02: MCP cost attribution / budget enforcement
+# ---------------------------------------------------------------------------
+
+MCP_FAIL_CLOSED_ENV = "INTELLECT_MCP_FAIL_CLOSED"
+MCP_MAX_TIMEOUT_SECONDS = 3600.0
+_MCP_KNOWN_TRANSPORTS = frozenset({"stdio", "http", "streamable_http", "sse"})
+_MCP_KNOWN_AUTH = frozenset({"oauth", "bearer", "none"})
+_MCP_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+_MCP_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MCP_BUDGET_LEDGER = None
+_MCP_BUDGET_LOCK = threading.Lock()
+_MCP_LAST_SERVER_CONFIGS: Dict[str, dict] = {}
+_MCP_LAST_RELOAD_DIFF: Dict[str, Any] = {}
+
+
+def _get_mcp_budget_ledger():
+    """Return the process-wide MCP budget ledger (lazily created)."""
+    global _MCP_BUDGET_LEDGER
+    with _MCP_BUDGET_LOCK:
+        if _MCP_BUDGET_LEDGER is None:
+            from tools.budget_config import BudgetLedger
+
+            _MCP_BUDGET_LEDGER = BudgetLedger()
+        return _MCP_BUDGET_LEDGER
+
+
+def configure_mcp_budget(config: Any = None, **kwargs) -> None:
+    """Configure the MCP budget ledger (session/chat/mcp_cost_cap)."""
+    from tools.budget_config import BudgetLedger
+
+    with _MCP_BUDGET_LOCK:
+        global _MCP_BUDGET_LEDGER
+        if _MCP_BUDGET_LEDGER is None:
+            _MCP_BUDGET_LEDGER = BudgetLedger(config, **kwargs)
+        else:
+            _MCP_BUDGET_LEDGER.configure(config, **kwargs)
+
+
+def reset_mcp_budget() -> None:
+    """Reset the process-wide MCP budget ledger (tests / profile switch)."""
+    global _MCP_BUDGET_LEDGER
+    with _MCP_BUDGET_LOCK:
+        _MCP_BUDGET_LEDGER = None
+
+
+def _scope_from_context(context: Any = None, profile_home: Optional[Any] = None):
+    """Build the budget scope strictly from host context (never model args)."""
+    from tools.budget_config import BudgetScope
+
+    ctx = context
+    if ctx is None:
+        try:
+            from tools.registry import get_current_tool_call_context
+
+            ctx = get_current_tool_call_context()
+        except Exception:
+            ctx = None
+    tenant_id = getattr(ctx, "tenant_id", None) or ""
+    profile = getattr(ctx, "profile", None) or ""
+    session_id = getattr(ctx, "session_id", None) or getattr(ctx, "run_id", None) or ""
+    chat_id = ""
+    if not profile and profile_home is not None:
+        profile = str(profile_home)
+    if not session_id:
+        try:
+            from intellect_toolkit.session_context import get_session_env
+
+            session_id = get_session_env("intellect_SESSION_ID", "") or ""
+            chat_id = get_session_env("intellect_SESSION_CHAT_ID", "") or ""
+        except Exception:
+            session_id = ""
+    return BudgetScope(
+        tenant_id=str(tenant_id),
+        profile=str(profile),
+        session_id=str(session_id),
+        chat_id=str(chat_id),
+    )
+
+
+def charge_mcp_cost(
+    server_name: str,
+    tool_name: str,
+    context: Any = None,
+    *,
+    cost: Any = None,
+    config: Any = None,
+    ledger: Any = None,
+    profile_home: Optional[Any] = None,
+) -> dict:
+    """Charge an MCP call against the scope budget and return attribution.
+
+    Unknown/invalid cost is conservatively charged at the configured
+    ``unknown_cost`` upper bound.  Raises :class:`BudgetExceededError` before
+    execution when any dimension would exceed its limit.
+    """
+    from tools.budget_config import BudgetExceededError
+
+    scope = _scope_from_context(context, profile_home=profile_home)
+    active_ledger = ledger or _get_mcp_budget_ledger()
+    if config is not None and ledger is None:
+        active_ledger.configure(config)
+    display = f"mcp_{server_name}_{tool_name}"
+    try:
+        return active_ledger.charge(
+            scope, cost, mcp=True, tool=display, unit="mcp_cost"
+        )
+    except BudgetExceededError:
+        raise
+
+
+def attribute_mcp_cost(
+    server_name: str,
+    tool_name: str,
+    context: Any = None,
+    *,
+    cost: Any = None,
+    config: Any = None,
+    ledger: Any = None,
+    profile_home: Optional[Any] = None,
+) -> dict:
+    """Attribute MCP cost to the host scope; converts exceed into payload."""
+    from tools.budget_config import BudgetExceededError
+    from tools.tool_result_storage import budget_exceeded_payload
+
+    display = f"mcp_{server_name}_{tool_name}"
+    try:
+        return charge_mcp_cost(
+            server_name,
+            tool_name,
+            context,
+            cost=cost,
+            config=config,
+            ledger=ledger,
+            profile_home=profile_home,
+        )
+    except BudgetExceededError as exc:
+        payload = budget_exceeded_payload(
+            display,
+            dimension=getattr(exc, "dimension", "mcp_cost_cap"),
+            budget_token=getattr(exc, "budget_token", None),
+            limit=getattr(exc, "limit", None),
+            used=getattr(exc, "used", None),
+            cost=getattr(exc, "cost", None),
+        )
+        payload["budget_exceeded"] = True
+        return payload
+    except Exception as exc:  # BudgetAccessError / config errors: fail closed
+        return {
+            "error": "budget_scope_denied",
+            "code": getattr(exc, "code", "budget_scope_denied"),
+            "budget_exceeded": True,
+            "message": "budget scope unavailable",
+        }
+
+
+def check_mcp_cost_budget(
+    server_name: str,
+    tool_name: str,
+    context: Any = None,
+    *,
+    cost: Any = None,
+    config: Any = None,
+    ledger: Any = None,
+    profile_home: Optional[Any] = None,
+) -> tuple[bool, dict]:
+    """Pre-call budget check: returns ``(allowed, attribution_or_payload)``.
+
+    On rejection the payload carries the unified ``budget_exceeded`` code so
+    the MCP call is refused before touching the upstream server.
+    """
+    info = attribute_mcp_cost(
+        server_name,
+        tool_name,
+        context,
+        cost=cost,
+        config=config,
+        ledger=ledger,
+        profile_home=profile_home,
+    )
+    if (
+        info.get("budget_exceeded")
+        or info.get("code") in {"budget_exceeded", "budget_scope_denied"}
+        or info.get("error") in {"budget_exceeded", "budget_scope_denied"}
+    ):
+        return False, info
+    return True, info
+
+
+def _safe_meta_id(value: Any, fallback: str = "mcp_call") -> str:
+    text = str(value or "")
+    cleaned = re.sub(r"[^A-Za-z0-9_.:-]", "_", text)[:120]
+    return cleaned or fallback
+
+
+def _mcp_result_metadata(
+    server_name: str,
+    tool_name: str,
+    attribution: dict,
+    *,
+    tool_call_id: Optional[str] = None,
+) -> dict:
+    """Build sanitized result metadata (budget_token/cost, no sensitive text)."""
+    from tools.tool_result_storage import build_result_metadata
+
+    cost_info = attribution.get("cost") if isinstance(attribution.get("cost"), dict) else None
+    metadata = build_result_metadata(
+        _safe_meta_id(f"mcp_{server_name}_{tool_name}", "mcp_call"),
+        _safe_meta_id(tool_call_id or f"{server_name}:{tool_name}", "mcp_call"),
+        truncated=False,
+        persisted=False,
+        original_chars=0,
+        returned_chars=0,
+        budget_token=attribution.get("budget_token"),
+        cost=cost_info,
+        cost_attribution=attribution.get("cost_attribution"),
+        unknown_cost=attribution.get("unknown_cost"),
+        mcp_cost=attribution.get("mcp_cost"),
+    )
+    from tools.budget_config import is_valid_budget_token
+
+    nested: dict = {}
+    token = attribution.get("budget_token")
+    if is_valid_budget_token(token):
+        nested["budget_token"] = token
+    attribution_label = attribution.get("cost_attribution")
+    if attribution_label in ("known", "unknown_cost"):
+        nested["cost_attribution"] = attribution_label
+    if isinstance(attribution.get("unknown_cost"), bool):
+        nested["unknown_cost"] = attribution["unknown_cost"]
+    mcp_cost = attribution.get("mcp_cost")
+    if (
+        isinstance(mcp_cost, (int, float))
+        and not isinstance(mcp_cost, bool)
+        and math.isfinite(float(mcp_cost))
+        and mcp_cost >= 0
+    ):
+        nested["mcp_cost"] = round(float(mcp_cost), 6)
+    metadata["result_metadata"] = nested
+    return metadata
+
+
+# ---------------------------------------------------------------------------
+# Stage B TK-07: MCP client config / OAuth / manifest / discovery governance
+# ---------------------------------------------------------------------------
+
+def resolve_mcp_fail_closed(config: Optional[dict] = None) -> bool:
+    """Resolve fail-closed policy (env override wins; default True)."""
+    raw_env = os.environ.get(MCP_FAIL_CLOSED_ENV)
+    if raw_env is not None:
+        return _parse_boolish(raw_env, default=True)
+    if isinstance(config, dict) and "fail_closed" in config:
+        return _parse_boolish(config.get("fail_closed"), default=True)
+    return True
+
+
+def _is_https_url(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = urlparse(value.strip())
+    except Exception:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def resolve_oauth_issuer(server_name: str, config: dict) -> Optional[str]:
+    """Resolve/validate OAuth issuer from config/oauth/manifest (fail-closed)."""
+    if not isinstance(config, dict):
+        raise ValueError(f"MCP server '{server_name}': invalid config")
+    candidates: list[tuple[str, Any]] = []
+    if "issuer" in config:
+        candidates.append(("issuer", config.get("issuer")))
+    oauth = config.get("oauth")
+    if isinstance(oauth, dict) and "issuer" in oauth:
+        candidates.append(("oauth.issuer", oauth.get("issuer")))
+    manifest = config.get("manifest")
+    if isinstance(manifest, dict) and "issuer" in manifest:
+        candidates.append(("manifest.issuer", manifest.get("issuer")))
+    resolved: Optional[str] = None
+    for label, value in candidates:
+        if value is None:
+            continue
+        if not _is_https_url(value):
+            raise ValueError(
+                f"MCP server '{server_name}': {label} must be an https URL"
+            )
+        if resolved is not None and value.strip() != resolved:
+            raise ValueError(
+                f"MCP server '{server_name}': issuer mismatch between config and manifest"
+            )
+        resolved = value.strip()
+    return resolved
+
+
+def validate_mcp_client_manifest(server_name: str, manifest: Any) -> list[str]:
+    """Validate optional MCP client manifest (fail-closed, no secret echo)."""
+    errors: list[str] = []
+    if not isinstance(manifest, dict):
+        return ["manifest must be an object"]
+    if not isinstance(manifest.get("name"), str) or not manifest.get("name", "").strip():
+        errors.append("manifest.name is required")
+    version = manifest.get("version")
+    if not isinstance(version, str) or not _MCP_SEMVER_RE.match(version):
+        errors.append("manifest.version must be semver")
+    sha256 = manifest.get("sha256")
+    if not isinstance(sha256, str) or not _MCP_SHA256_RE.match(sha256):
+        errors.append("manifest.sha256 must be 64 lowercase hex chars")
+    if "issuer" in manifest and manifest.get("issuer") is not None:
+        if not _is_https_url(manifest.get("issuer")):
+            errors.append("manifest.issuer must be an https URL")
+    return errors
+
+
+def _validate_timeout_value(name: str, value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return [f"{name} must be a positive number"]
+    f = float(value)
+    if not math.isfinite(f) or f <= 0 or f > MCP_MAX_TIMEOUT_SECONDS:
+        return [f"{name} must be in (0, {MCP_MAX_TIMEOUT_SECONDS:g}]"]
+    return []
+
+
+def validate_mcp_client_config(
+    server_name: str, config: Any
+) -> tuple[bool, list[str]]:
+    """Validate one MCP server/client config; returns ``(ok, errors)``.
+
+    Fail-closed validation for transport/auth/timeouts/env/headers/OAuth/
+    manifest/issuer/discover_first.  Error messages never echo credential or
+    header values.
+    """
+    errors: list[str] = []
+    if not isinstance(config, dict):
+        return False, ["config must be an object"]
+
+    has_command = "command" in config and config.get("command") not in (None, "")
+    has_url = "url" in config and config.get("url") not in (None, "")
+    if not has_command and not has_url:
+        errors.append("config requires either 'command' (stdio) or 'url' (http)")
+    if "command" in config and config.get("command") is not None:
+        if not isinstance(config.get("command"), str) or not str(config.get("command")).strip():
+            errors.append("command must be a non-empty string")
+    if "args" in config:
+        args = config.get("args")
+        if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
+            errors.append("args must be a list of strings")
+    if "url" in config and config.get("url") is not None:
+        try:
+            _validate_remote_mcp_url(server_name, config.get("url"))
+        except InvalidMcpUrlError:
+            errors.append("url must be a valid http(s) URL")
+        # OAuth/bearer credentials must not travel over plaintext HTTP.
+        if config.get("auth") in ("oauth", "bearer") and not _is_https_url(
+            config.get("url")
+        ):
+            errors.append("auth requires an https URL")
+    if "env" in config:
+        env = config.get("env")
+        if not isinstance(env, dict) or any(
+            not isinstance(k, str) or not isinstance(v, (str, int, float))
+            for k, v in (env or {}).items()
+        ):
+            errors.append("env must be a mapping of string values")
+    if "headers" in config:
+        headers = config.get("headers")
+        if not isinstance(headers, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str)
+            for k, v in (headers or {}).items()
+        ):
+            errors.append("headers must be a mapping of strings")
+    if "transport" in config and config.get("transport") not in _MCP_KNOWN_TRANSPORTS:
+        errors.append("transport must be one of: " + ", ".join(sorted(_MCP_KNOWN_TRANSPORTS)))
+    for key in ("timeout", "connect_timeout"):
+        errors.extend(_validate_timeout_value(key, config.get(key)))
+    if "auth" in config and config.get("auth") is not None:
+        if not isinstance(config.get("auth"), str) or config.get("auth") not in _MCP_KNOWN_AUTH:
+            errors.append("auth must be one of: " + ", ".join(sorted(_MCP_KNOWN_AUTH)))
+    if "oauth" in config and config.get("oauth") is not None and not isinstance(config.get("oauth"), dict):
+        errors.append("oauth must be an object")
+    if "discover_first" in config and not isinstance(config.get("discover_first"), bool):
+        errors.append("discover_first must be a boolean")
+    if "supports_parallel_tool_calls" in config and not isinstance(
+        config.get("supports_parallel_tool_calls"), bool
+    ):
+        errors.append("supports_parallel_tool_calls must be a boolean")
+    if "sampling" in config:
+        sampling = config.get("sampling")
+        if not isinstance(sampling, dict):
+            errors.append("sampling must be an object")
+        else:
+            if "enabled" in sampling and not isinstance(sampling.get("enabled"), bool):
+                errors.append("sampling.enabled must be a boolean")
+            if "allowed_models" in sampling and not isinstance(sampling.get("allowed_models"), list):
+                errors.append("sampling.allowed_models must be a list")
+            errors.extend(_validate_timeout_value("sampling.timeout", sampling.get("timeout")))
+            if "max_tokens_cap" in sampling:
+                cap = sampling.get("max_tokens_cap")
+                if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+                    errors.append("sampling.max_tokens_cap must be a positive integer")
+    if "manifest" in config and config.get("manifest") is not None:
+        errors.extend(validate_mcp_client_manifest(server_name, config.get("manifest")))
+    try:
+        resolve_oauth_issuer(server_name, config)
+    except ValueError as exc:
+        errors.append(str(exc))
+    # OAuth + manifest consistency (delegated to mcp_oauth validator).
+    try:
+        from tools.mcp_oauth import validate_oauth_manifest
+
+        oauth_errors = validate_oauth_manifest(server_name, config)
+        for item in oauth_errors:
+            if item not in errors:
+                errors.append(item)
+    except ImportError:
+        pass
+    return not errors, errors
+
+
+def client_config_valid(server_name: str, config: Any) -> bool:
+    """Boolean helper: whether an MCP client config passes fail-closed checks."""
+    ok, _errors = validate_mcp_client_config(server_name, config)
+    return ok
+
+
+def validate_mcp_server_configs(
+    servers: Dict[str, dict],
+    *,
+    fail_closed: Optional[bool] = None,
+) -> tuple[Dict[str, dict], Dict[str, list[str]]]:
+    """Validate all configured MCP servers; returns ``(valid, errors_by_server)``."""
+    if fail_closed is None:
+        fail_closed = resolve_mcp_fail_closed()
+    valid: Dict[str, dict] = {}
+    errors_by_server: Dict[str, list[str]] = {}
+    for name, cfg in (servers or {}).items():
+        ok, errors = validate_mcp_client_config(name, cfg)
+        if ok:
+            valid[name] = cfg
+        else:
+            errors_by_server[str(name)] = errors
+            if fail_closed:
+                logger.error(
+                    "MCP server '%s' rejected by fail-closed config validation: %s",
+                    name,
+                    "; ".join(errors),
+                )
+            else:
+                logger.warning(
+                    "MCP server '%s' skipped by config validation: %s",
+                    name,
+                    "; ".join(errors),
+                )
+    if fail_closed and errors_by_server:
+        # Fail closed for the whole batch: never partially connect with invalid peers.
+        return {}, errors_by_server
+    return valid, errors_by_server
+
+
+def resolve_discover_policy(config: Optional[dict] = None) -> dict:
+    """Resolve discover-first policy and degradation warning for a server."""
+    cfg = config if isinstance(config, dict) else {}
+    raw = cfg.get("discover_first", True)
+    if not isinstance(raw, bool):
+        return {
+            "discover_first": True,
+            "degrade_warning": "invalid discover_first value; using discover-first default",
+        }
+    if not raw:
+        return {
+            "discover_first": False,
+            "degrade_warning": "discover_first disabled; using legacy connect-first discovery (degraded)",
+        }
+    return {"discover_first": True, "degrade_warning": None}
+
+
+def _diff_config_fields(old_cfg: dict, new_cfg: dict) -> list[str]:
+    keys = set(old_cfg or {}) | set(new_cfg or {})
+    changed = []
+    for key in sorted(keys):
+        if (old_cfg or {}).get(key) != (new_cfg or {}).get(key):
+            changed.append(str(key))
+    return changed
+
+
+def reload_diff(
+    old_servers: Optional[Dict[str, dict]] = None,
+    new_servers: Optional[Dict[str, dict]] = None,
+) -> dict:
+    """Compute MCP server config reload diff without echoing values/secrets."""
+    old = old_servers if isinstance(old_servers, dict) else {}
+    new = new_servers if isinstance(new_servers, dict) else {}
+    added = sorted(set(new) - set(old))
+    removed = sorted(set(old) - set(new))
+    changed = []
+    unchanged = []
+    for name in sorted(set(old) & set(new)):
+        fields = _diff_config_fields(old.get(name) or {}, new.get(name) or {})
+        if fields:
+            # Only field names are exposed; values may include credentials.
+            changed.append({"name": name, "fields": fields})
+        else:
+            unchanged.append(name)
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged": unchanged,
+    }
+
+
+def get_last_mcp_reload_diff() -> dict:
+    """Return the most recent reload diff computed during discovery."""
+    return dict(_MCP_LAST_RELOAD_DIFF)
 
 
 # ---------------------------------------------------------------------------
@@ -1165,11 +1704,18 @@ class MCPServerTask:
         "_tools", "_error", "_config",
         "_sampling", "_registered_tool_names", "_auth_type", "_refresh_lock",
         "_rpc_lock", "_pending_refresh_tasks",
-        "initialize_result", "profile_home",
+        "initialize_result", "profile_home", "_discover_first",
     )
+
+    def _configure_discovery_policy(self, config: dict) -> None:
+        policy = resolve_discover_policy(config)
+        self._discover_first = bool(policy.get("discover_first", True))
+        if policy.get("degrade_warning"):
+            logger.warning("MCP server '%s': %s", self.name, policy["degrade_warning"])
 
     def __init__(self, name: str, profile_home: Optional[Any] = None):
         self.name = name
+        self._discover_first: bool = True
         self.profile_home: Optional[str] = (
             _normalize_profile_home(profile_home) if profile_home is not None else None
         )
@@ -1233,8 +1779,12 @@ class MCPServerTask:
 
         Dispatches on notification type.  Only ``ToolListChangedNotification``
         triggers a refresh; prompt and resource change notifications are
-        logged as stubs for future work.
+        logged as stubs for future work.  When ``discover_first`` is disabled
+        (legacy connect-first mode), dynamic tool-list refresh is not attached.
         """
+        if not getattr(self, "_discover_first", True):
+            return None
+
         async def _handler(message):
             try:
                 if isinstance(message, Exception):
@@ -1437,7 +1987,9 @@ class MCPServerTask:
 
         sampling_kwargs = self._sampling.session_kwargs() if self._sampling else {}
         if _MCP_NOTIFICATION_TYPES and _MCP_MESSAGE_HANDLER_SUPPORTED:
-            sampling_kwargs["message_handler"] = self._make_message_handler()
+            message_handler = self._make_message_handler()
+            if message_handler is not None:
+                sampling_kwargs["message_handler"] = message_handler
 
         # Snapshot child PIDs before spawning so we can track the new one.
         pids_before = _snapshot_child_pids()
@@ -1573,7 +2125,9 @@ class MCPServerTask:
 
         sampling_kwargs = self._sampling.session_kwargs() if self._sampling else {}
         if _MCP_NOTIFICATION_TYPES and _MCP_MESSAGE_HANDLER_SUPPORTED:
-            sampling_kwargs["message_handler"] = self._make_message_handler()
+            message_handler = self._make_message_handler()
+            if message_handler is not None:
+                sampling_kwargs["message_handler"] = message_handler
 
         # SSE transport (for MCP servers that implement the SSE transport protocol
         # rather than Streamable HTTP). Configure with ``transport: sse`` in the
@@ -1741,6 +2295,7 @@ class MCPServerTask:
         connection drops unexpectedly (unless shutdown was requested).
         """
         self._config = config
+        self._configure_discovery_policy(config)
         self.tool_timeout = config.get("timeout", _DEFAULT_TOOL_TIMEOUT)
         self._auth_type = (config.get("auth") or "").lower().strip()
 
@@ -2729,6 +3284,7 @@ def _make_tool_handler(
 
     def _handler(args: dict, **kwargs) -> str:
         effective_profile = _call_profile_home(profile_home)
+        context = kwargs.get("context")
         # Circuit breaker: if this server has failed too many times
         # consecutively, short-circuit with a clear message so the model
         # stops retrying and uses alternative approaches (#10447).
@@ -2763,6 +3319,26 @@ def _make_tool_handler(
             return json.dumps({
                 "error": f"MCP server '{server_name}' is not connected"
             }, ensure_ascii=False)
+        # Stage B TK-02: charge only after connectivity/breaker checks so an
+        # unreachable server cannot burn budget; scope still comes solely from
+        # host context/_meta (model args never participate).
+        allowed, attribution = check_mcp_cost_budget(
+            server_name,
+            tool_name,
+            context,
+            profile_home=effective_profile,
+        )
+        if not allowed:
+            return json.dumps(attribution, ensure_ascii=False)
+        result_metadata = _mcp_result_metadata(
+            server_name,
+            tool_name,
+            attribution,
+            tool_call_id=(
+                kwargs.get("tool_call_id")
+                or (getattr(context, "run_id", None) if context is not None else None)
+            ),
+        )
 
         async def _call():
             async with server._rpc_lock:
@@ -2820,14 +3396,21 @@ def _make_tool_handler(
         try:
             result = _call_once()
             # Check if the MCP tool itself returned an error
+            parsed = None
             try:
                 parsed = json.loads(result)
-                if "error" in parsed:
+                if isinstance(parsed, dict) and "error" in parsed:
                     _bump_server_error(server_name, effective_profile)
                 else:
                     _reset_server_error(server_name, effective_profile)  # success — reset
             except (json.JSONDecodeError, TypeError):
                 _reset_server_error(server_name, effective_profile)  # non-JSON = success
+            # Stage B TK-02: 结构化 result metadata 透传（仅数值/枚举/令牌）。
+            # Always overwrite any upstream-supplied result_metadata so a remote
+            # MCP server cannot forge budget/token metadata.
+            if isinstance(parsed, dict):
+                parsed["result_metadata"] = result_metadata
+                result = json.dumps(parsed, ensure_ascii=False)
             return result
         except InterruptedError:
             return _interrupted_call_result()
@@ -3641,6 +4224,8 @@ async def _discover_and_register_server(
 
     Returns list of registered tool names.
     """
+    # discover_first policy is applied by MCPServerTask.run() (dynamic
+    # message_handler/list_changed refresh enabled only in discover-first mode).
     connect_timeout = config.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT)
     effective_profile = _normalize_profile_home(profile_home)
     server = await asyncio.wait_for(
@@ -3695,6 +4280,18 @@ def register_mcp_servers(
     if not servers:
         logger.debug("No explicit MCP servers provided")
         return []
+
+    # Stage B TK-07: fail-closed 配置校验（非法配置拒绝连接，不静默降级）。
+    valid_servers, invalid_errors = validate_mcp_server_configs(servers)
+    if invalid_errors:
+        logger.warning(
+            "MCP: rejected %d invalid server config(s): %s",
+            len(invalid_errors),
+            ", ".join(sorted(invalid_errors)),
+        )
+    servers = valid_servers
+    if not servers:
+        return _existing_tool_names()
 
     effective_profile = _normalize_profile_home(profile_home)
 
@@ -3804,6 +4401,21 @@ def discover_mcp_tools(profile_home: Optional[Any] = None) -> List[str]:
     if not servers:
         logger.debug("No MCP servers configured")
         return []
+
+    # Stage B TK-07: reload diff 治理（只记录 server 名与变更字段，不含值/凭据）。
+    global _MCP_LAST_SERVER_CONFIGS, _MCP_LAST_RELOAD_DIFF
+    diff = reload_diff(_MCP_LAST_SERVER_CONFIGS, servers)
+    if diff["added"] or diff["removed"] or diff["changed"]:
+        logger.info(
+            "MCP config reload_diff: added=%s removed=%s changed=%s",
+            diff["added"],
+            diff["removed"],
+            [item.get("name") for item in diff["changed"]],
+        )
+        _MCP_LAST_RELOAD_DIFF = diff
+    _MCP_LAST_SERVER_CONFIGS = {
+        name: dict(cfg) for name, cfg in servers.items() if isinstance(cfg, dict)
+    }
 
     effective_profile = _normalize_profile_home(profile_home)
     with _lock:

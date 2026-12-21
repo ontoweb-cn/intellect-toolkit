@@ -80,3 +80,15 @@ Stage A 15 项缺陷按批准方案全部落地；步骤 5 基线 15 例（1 PAS
 - `INSTALL_POLICY` 增加 `external` 策略；`should_allow_install(..., explicit_external=False)` 默认阻断 external 安装，显式启用后才按扫描策略处理。
 - `create_mcp_server` 统一为加固 stdio server shim；无宿主上下文时技能锁审计 actor 标记 `unverified:`。
 - 回归：pytest 29 passed / 1 skipped；夹具 17/17 PASS；双仓联调 6/6 + Rust MCPClient 1 passed。
+
+## 10. 发布冒烟与 R6-5 锁/curator 收口（2026-12-21）
+
+- **Stage A 发布冒烟**（`tests/e2e-tests/fixtures/hermes-toolkit-stage-a/release_smoke.sh`）：`uv build --wheel` 构建成功且 wheel 含核心包与 11+ `plugin.yaml`；`uv venv --python 3.13` 隔离安装；干净 cwd 无 PYTHONPATH 导入 `tools/intellect_toolkit/python_tool_server` 成功；从 wheel 启动 `python -m python_tool_server --expose-all` 完成 MCP stdio 握手/tools list（含 terminal `_meta.intellect` 与 meta 工具）；版本配对检查 toolkit `0.8.20` + team `0.8.23` 满足 `>=0.8.20,<0.9`；**7/7 CHECK PASS**（`results/hermes-toolkit-stage-a/release-smoke.log`）。
+- **R6-5 锁/curator 接口**：`tools/skill_usage.py` 新增 `_skill_dir_locked`；`list_agent_created_skill_names()` 排除锁定技能；`archive_skill()` 对 `.lock.json` 技能返回拒绝且不移动；新增测试 `test_curator_skips_locked_skill_and_refuses_archive`；pytest **30 passed, 1 skipped**；R6-5 关闭。
+
+## 11. 第四轮评审修复（2026-12-21）
+
+- **auto_load 信任来源**：新增安装 provenance sidecar `.provenance.json`（skills_hub 安装时写入 source/tier）；auto_load 以侧车/外部目录为准，frontmatter 自报只能保守触发阻断、不能降级信任；侧车非法 fail-closed。
+- **锁/curator 覆盖**：`skill_usage` 增加 `list_locked_skill_names()`、`list_agent_created_skill_names(exclude_locked=True)` 可观测参数；`restore_skill` 拒绝恢复锁定技能；`set_state`/`forget` 对锁定技能拒绝；`agent_created_report` 显示 `locked` 状态。
+- **发布冒烟隔离与完整性**：`release_smoke.sh` 在临时副本中构建 wheel（不污染仓库 `uv.lock`），新增 `release_temp_copy`、`release_wheel_bundled_plugins_valid`（隔离 venv 中对 wheel 内 11 个插件执行 validator v2）与 `release_no_repo_mutation` 检查；**10/10 CHECK PASS**（`results/hermes-toolkit-stage-a/release-smoke.log`）。
+- **回归**：`uv run --extra dev pytest -q` **32 passed, 1 skipped**（新增 provenance 侧车覆盖/锁状态与报告可见性测试）；Stage B 夹具 grep 检查增加注释行过滤。

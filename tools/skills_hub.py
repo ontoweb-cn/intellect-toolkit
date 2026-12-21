@@ -3260,6 +3260,24 @@ def install_from_quarantine(
 
     install_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(quarantine_path), str(install_dir))
+    # Trusted provenance sidecar (used by auto_load/curator; frontmatter
+    # self-report must never be trusted for tier decisions). Fail closed: an
+    # installed skill without trusted provenance must not stay behind.
+    try:
+        import json as _json, time as _time
+        _prov = {
+            "schema_version": 1,
+            "source": str(getattr(bundle, "source", "") or ""),
+            "tier": str(getattr(bundle, "trust_level", "") or "community"),
+            "identifier": str(getattr(bundle, "identifier", "") or ""),
+            "recorded_at": int(_time.time()),
+        }
+        (install_dir / ".provenance.json").write_text(
+            _json.dumps(_prov, ensure_ascii=False), encoding="utf-8"
+        )
+    except Exception as exc:
+        shutil.rmtree(install_dir, ignore_errors=True)
+        raise RuntimeError("failed to write skill provenance sidecar") from exc
 
     # Record in lock file
     lock = HubLockFile()

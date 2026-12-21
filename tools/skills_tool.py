@@ -1707,19 +1707,34 @@ def _find_skill_body_for_auto_load(name: str, context: dict | None = None,
                     continue
                 text = skill_md.read_text(encoding="utf-8")
                 frontmatter, body = _parse_frontmatter(text)
-                # Fail-closed provenance check: a skill declaring external
-                # source/tier (even if placed under local skills/) requires
-                # explicit host allow_external.
+                # Fail-closed provenance check: trusted .provenance.json
+                # sidecar (written by installers) and external-dir path win
+                # over self-reported frontmatter, which cannot downgrade trust.
                 fm_source = str(frontmatter.get("source", "") or "").strip().lower()
                 fm_tier = str(frontmatter.get("tier", "") or "").strip().lower()
                 fm_trust = str(frontmatter.get("trust_level", "") or "").strip().lower()
-                is_external_meta = (
+                fm_external = (
                     fm_tier == "external"
                     or fm_trust == "external"
                     or fm_source.startswith(("external:", "external/"))
                     or fm_source == "external"
                 )
-                if is_external_meta and not allow_external:
+                sidecar_external = False
+                prov_file = skill_md.parent / ".provenance.json"
+                if prov_file.is_file():
+                    try:
+                        import json as _json
+                        prov = _json.loads(prov_file.read_text(encoding="utf-8"))
+                        p_tier = str(prov.get("tier", "") or "").strip().lower()
+                        p_source = str(prov.get("source", "") or "").strip().lower()
+                        if p_tier not in ("", "official", "builtin", "trusted", "verified"):
+                            sidecar_external = True
+                        if p_source.startswith(("external:", "external/")) or p_source == "external":
+                            sidecar_external = True
+                    except Exception:
+                        # Malformed provenance sidecar -> fail-closed as external.
+                        sidecar_external = True
+                if (is_external or fm_external or sidecar_external) and not allow_external:
                     continue
                 content = (body or "").strip() or str(frontmatter.get("description", "")).strip()
                 if content:

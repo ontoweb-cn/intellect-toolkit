@@ -1,0 +1,20 @@
+=== Stage B TK-02 结果治理/预算 (2026-12-21T16:59:30Z) ===
+--- 基线：既有结果/预算基础 ---
+8:  ``session_budget`` / ``chat_budget`` / ``mcp_cost_cap`` 与未知成本保守计入；
+36:# T-C5: MCP tools (`mcp_<server>_<tool>`) get a tight per-result gate so a
+38:# tool_overrides > mcp_ prefix (this) > registry > default (deep-dive §8).
+54:class BudgetConfigError(ValueError):
+122:    mcp_cost_cap: float = DEFAULT_MCP_COST_CAP
+129:            "mcp_cost_cap": self.mcp_cost_cap,
+174:    for key in ("session_budget", "chat_budget", "mcp_cost_cap", "unknown_cost"):
+181:        for key in ("session_budget", "chat_budget", "mcp_cost_cap", "unknown_cost"):
+188:            for key in ("session_budget", "chat_budget", "mcp_cost_cap", "unknown_cost"):
+201:    """Resolve ``session_budget/chat_budget/mcp_cost_cap`` for a scope.
+213:            mcp_cost_cap=_coerce_limit(config.mcp_cost_cap, "mcp_cost_cap", DEFAULT_MCP_COST_CAP),
+221:        "mcp_cost_cap": DEFAULT_MCP_COST_CAP,
+CHECK tk02_budget_config_baseline=PASS
+CHECK tk02_result_storage_baseline=PASS
+--- 目标能力检查 ---
+CHECK tk02_session_chat_cost_budget_exists=PASS
+CHECK tk02_cost_attribution_metadata_exists=PASS
+CHECK tk02_budget_enforced_in_mcp_path=PASS

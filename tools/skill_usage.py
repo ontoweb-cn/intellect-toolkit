@@ -217,14 +217,12 @@ def _read_hub_installed_names() -> Set[str]:
     return set()
 
 
-def list_agent_created_skill_names() -> List[str]:
+def list_agent_created_skill_names(exclude_locked: bool = True) -> List[str]:
     """Enumerate skills explicitly authored by the agent.
 
-    The curator operates exclusively on this set. Skills are only eligible
-    after ``skill_manage(action="create")`` marks them in ``.usage.json``;
-    manually authored skills must not be inferred from filesystem location.
-    Bundled / hub skills are maintained by their upstream sources and must
-    never be pruned here.
+    ``exclude_locked=True`` (default) keeps locked skills out of the curator
+    prune/archive candidate set. Pass False for status/reporting views that
+    should still show locked skills.
     """
     base = _skills_dir()
     if not base.exists():
@@ -243,6 +241,9 @@ def list_agent_created_skill_names() -> List[str]:
         try:
             rel = skill_md.relative_to(base)
         except ValueError:
+            continue
+        # R6-5: locked skills are never curator-prunable candidates.
+        if exclude_locked and _skill_dir_locked(skill_md.parent):
             continue
         name = _read_skill_name(skill_md, fallback=skill_md.parent.name)
         if name in off_limits:
@@ -466,6 +467,9 @@ def forget(skill_name: str) -> None:
     """Drop a skill's usage entry entirely. Called when the skill is deleted."""
     if not skill_name:
         return
+    if _skill_locked_by_name(skill_name):
+        logger.warning("skill_usage.forget refused: skill '%s' is locked", skill_name)
+        return
     try:
         with _usage_file_lock():
             data = load_usage()
@@ -480,11 +484,40 @@ def forget(skill_name: str) -> None:
 # Archive / restore
 # ---------------------------------------------------------------------------
 
+def list_locked_skill_names() -> List[str]:
+    """Return agent-created skill names currently protected by .lock.json."""
+    names = list_agent_created_skill_names(exclude_locked=False)
+    return [n for n in names if _skill_locked_by_name(n)]
+
+
+def _skill_locked_by_name(skill_name: str) -> bool:
+    if not skill_name:
+        return False
+    try:
+        d = _find_skill_dir(skill_name)
+        return bool(d is not None and _skill_dir_locked(d))
+    except Exception:
+        return True
+
+
+def _skill_dir_locked(skill_dir: Path) -> bool:
+    """Return True when the skill dir has an active .lock.json (R6-5)."""
+    import json as _json
+    lock = Path(skill_dir) / ".lock.json"
+    if not lock.is_file():
+        return False
+    try:
+        data = _json.loads(lock.read_text(encoding="utf-8"))
+        return bool(isinstance(data, dict) and data.get("locked_by"))
+    except Exception:
+        # Fail-closed: malformed lock still protects the skill from curator.
+        return True
+
+
 def archive_skill(skill_name: str) -> Tuple[bool, str]:
     """Move an agent-created skill directory to ~/.intellect/skills/.archive/.
 
-    Returns (ok, message). Never archives bundled or hub skills — callers are
-    responsible for checking provenance, but we double-check here as a safety net.
+    Returns (ok, message). Never archives bundled, hub, or locked skills.
     """
     if not is_agent_created(skill_name):
         return False, f"skill '{skill_name}' is bundled or hub-installed; never archive"
@@ -492,6 +525,8 @@ def archive_skill(skill_name: str) -> Tuple[bool, str]:
     skill_dir = _find_skill_dir(skill_name)
     if skill_dir is None:
         return False, f"skill '{skill_name}' not found"
+    if _skill_dir_locked(skill_dir):
+        return False, f"skill '{skill_name}' is locked (.lock.json); curator refuses to archive"
 
     archive_root = _archive_dir()
     try:
@@ -551,6 +586,8 @@ def restore_skill(skill_name: str) -> Tuple[bool, str]:
         return False, f"skill '{skill_name}' not found in archive"
 
     src = candidates[0]
+    if _skill_dir_locked(src):
+        return False, f"skill '{skill_name}' is locked (.lock.json); unlock explicitly before restore"
     dest = _skills_dir() / skill_name
     if dest.exists():
         return False, f"destination already exists: {dest}"
@@ -595,7 +632,7 @@ def agent_created_report() -> List[Dict[str, Any]]:
     with defaults so callers can always index fields."""
     data = load_usage()
     rows: List[Dict[str, Any]] = []
-    for name in list_agent_created_skill_names():
+    for name in list_agent_created_skill_names(exclude_locked=False):
         rec = data.get(name)
         if not isinstance(rec, dict):
             rec = _empty_record()
@@ -603,6 +640,7 @@ def agent_created_report() -> List[Dict[str, Any]]:
         for k, v in base.items():
             rec.setdefault(k, v)
         row = {"name": name, **rec}
+        row["locked"] = _skill_locked_by_name(name)
         row["last_activity_at"] = latest_activity_at(row)
         row["activity_count"] = activity_count(row)
         rows.append(row)

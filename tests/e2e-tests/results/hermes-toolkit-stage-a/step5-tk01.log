@@ -1,44 +1,84 @@
-=== Stage A TK-01 元数据/上下文 (2026-12-21T14:56:21Z) ===
+=== Stage A TK-01 元数据/上下文 (2026-12-21T16:59:30Z) ===
 --- 基线：工具数量/旧测试 ---
 INFO add_decision: Id::<PubGrubPackage>(0) @ 0a0.dev0 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(1) @ 0.8.20 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(2) @ 0.8.20 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(3) @ 0.8.20 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(6) @ 6.2.4 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(4) @ 0.29.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(4) @ 0.8.20 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(13) @ 0.8.20 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(7) @ 6.2.4 without checking dependencies    
 INFO add_decision: Id::<PubGrubPackage>(5) @ 0.29.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(15) @ 0.29.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(7) @ 7.2.2 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(8) @ 1.2.4 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(9) @ 6.0.5 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(10) @ 2.34.2 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(11) @ 15.0.1 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(12) @ 8.4.2 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(13) @ 2.4.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(14) @ 4.0.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(16) @ 4.16.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(17) @ 2026.11.20 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(18) @ 1.0.9 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(19) @ 3.22 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(20) @ 1.0.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(21) @ 3.5.3 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(22) @ 2.8.1 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(23) @ 0.4.6 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(24) @ 0.4.6 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(33) @ 0.4.6 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(25) @ 2.3.1 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(26) @ 26.4 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(27) @ 1.7.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(28) @ 2.21.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(29) @ 2026.6 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(30) @ 4.16.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(31) @ 4.16.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(34) @ 4.16.0 without checking dependencies    
-INFO add_decision: Id::<PubGrubPackage>(32) @ 0.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(6) @ 0.29.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(18) @ 0.29.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(8) @ 7.2.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(9) @ 1.2.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(10) @ 6.0.5 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(11) @ 2.34.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(12) @ 15.0.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(14) @ 8.4.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(15) @ 2.4.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(16) @ 1.30.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(17) @ 4.0.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(19) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(20) @ 2026.11.20 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(21) @ 1.0.9 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(22) @ 3.22 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(23) @ 1.0.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(24) @ 3.5.3 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(25) @ 2.8.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(26) @ 0.4.6 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(27) @ 0.4.6 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(52) @ 0.4.6 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(28) @ 2.3.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(29) @ 26.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(30) @ 1.7.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(31) @ 2.21.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(42) @ 0.4.3 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(43) @ 4.26.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(32) @ 2.14.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(33) @ 2.14.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(57) @ 2.14.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(59) @ 2.50.5 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(44) @ 2.16.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(34) @ 2.15.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(35) @ 2.15.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(60) @ 2.15.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(45) @ 0.0.37 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(36) @ 312 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(37) @ 312 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(62) @ 312 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(46) @ 4.0.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(38) @ 1.11.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(39) @ 1.11.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(63) @ 1.11.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(47) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(50) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(65) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(64) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(66) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(48) @ 0.4.5 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(40) @ 0.58.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(41) @ 0.58.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(67) @ 0.58.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(49) @ 2026.6 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(51) @ 0.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(53) @ 26.1.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(54) @ 2025.9.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(55) @ 0.37.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(56) @ 2026.9.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(58) @ 0.8.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(61) @ 51.0.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(68) @ 8.5.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(69) @ 2.1.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(70) @ 2.1.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(71) @ 2.1.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(72) @ 3.12 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(73) @ 3.12 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(74) @ 3.12 without checking dependencies    
 registered_tools= 75
 CHECK tk01_tool_count_baseline_75=PASS
-...s.........................                                            [100%]
-28 passed, 1 skipped in 0.41s
+...s..................................................                   [100%]
+53 passed, 1 skipped in 3.27s
 CHECK tk01_existing_tests=PASS
 --- 目标能力检查 ---
 CHECK tk01_metadata_fields_in_registry=PASS
