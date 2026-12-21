@@ -1,5 +1,5 @@
-=== Stage C TC-TK-TK08-02 update/backup/rollback/locked (2026-12-21T22:05:51Z) ===
-INTELLECT_HOME=/var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T//e2e-hermes-toolkit-stage-c-20261222-c02-uvzS2o
+=== Stage C TC-TK-TK08-02 update/backup/rollback/locked (2026-12-21T22:19:14Z) ===
+INTELLECT_HOME=/var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T//e2e-hermes-toolkit-stage-c-20261222-c02-ddQhLY
 --- 基线：Stage A 插件/技能锁基础 ---
 CHECK c02_content_lock_baseline=PASS
 --- 目标能力检查 ---

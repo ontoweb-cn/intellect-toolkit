@@ -4323,9 +4323,20 @@ def _inspect_hub_entry(name: str, entry: dict, *, include_provenance: bool = Tru
     }
 
 
-def verify_hub_skills(skill_names: Optional[List[str]] = None) -> dict:
-    """Read-only hub integrity verification (no network, no disk writes)."""
-    lock = HubLockFile()
+VERIFY_MAX_RETRIES = 2
+VERIFY_RETRY_DELAY = 0.05
+
+
+def _path_fingerprint(path: Path):
+    """Read-only stat fingerprint used to detect concurrent replacements."""
+    try:
+        st = path.stat()
+        return (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0))
+    except OSError:
+        return None
+
+
+def _verify_hub_skills_once(lock: HubLockFile, skill_names: Optional[List[str]]) -> dict:
     try:
         data = lock.load()
     except LockFileError as exc:
@@ -4356,9 +4367,58 @@ def verify_hub_skills(skill_names: Optional[List[str]] = None) -> dict:
     }
 
 
-def hub_status_report(include_provenance: bool = True) -> dict:
-    """Return read-only hub status/provenance/locked listing for the active profile."""
+def verify_hub_skills(
+    skill_names: Optional[List[str]] = None,
+    *,
+    max_retries: int = VERIFY_MAX_RETRIES,
+    retry_delay: float = VERIFY_RETRY_DELAY,
+) -> dict:
+    """Read-only hub integrity verification (no network, no disk writes).
+
+    Transient drift during concurrent install/update is retried with a
+    read-only lock-file fingerprint check; if the lock keeps changing across
+    attempts, returns status ``concurrent_modification`` instead of a
+    misleading tamper classification.
+    """
     lock = HubLockFile()
+    max_retries = max(0, int(max_retries))
+    attempts = 0
+    last_result = None
+    last_changed = False
+    for attempt in range(max_retries + 1):
+        attempts = attempt + 1
+        fp_before = _path_fingerprint(lock.path)
+        result = _verify_hub_skills_once(lock, skill_names)
+        fp_after = _path_fingerprint(lock.path)
+        changed = fp_before != fp_after
+        last_result = result
+        last_changed = changed
+        if result.get("ok") and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if result.get("status") == "lock_invalid" and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if attempt < max_retries:
+            time.sleep(max(0.0, retry_delay))
+    result = dict(last_result or {})
+    result["attempts"] = attempts
+    if last_changed:
+        result["ok"] = False
+        result["status"] = "concurrent_modification"
+        result["concurrent_modification"] = True
+        errors = list(result.get("errors") or [])
+        if "concurrent_modification" not in errors:
+            errors.append("concurrent_modification")
+        result["errors"] = errors
+    else:
+        result["concurrent_modification"] = False
+    return result
+
+
+def _hub_status_report_once(lock: HubLockFile, include_provenance: bool) -> dict:
     try:
         data = lock.load()
     except LockFileError as exc:
@@ -4381,6 +4441,55 @@ def hub_status_report(include_provenance: bool = True) -> dict:
         "items": items,
         "errors": [],
     }
+
+
+def hub_status_report(
+    include_provenance: bool = True,
+    *,
+    max_retries: int = VERIFY_MAX_RETRIES,
+    retry_delay: float = VERIFY_RETRY_DELAY,
+) -> dict:
+    """Read-only hub status/provenance/locked listing with transient-drift retry."""
+    lock = HubLockFile()
+    max_retries = max(0, int(max_retries))
+    attempts = 0
+    last_result = None
+    last_changed = False
+    for attempt in range(max_retries + 1):
+        attempts = attempt + 1
+        fp_before = _path_fingerprint(lock.path)
+        result = _hub_status_report_once(lock, include_provenance)
+        fp_after = _path_fingerprint(lock.path)
+        changed = fp_before != fp_after
+        items_dirty = any(
+            isinstance(it, dict) and it.get("status") != "ok"
+            for it in (result.get("items") or [])
+        )
+        last_result = result
+        last_changed = changed
+        if not changed and not items_dirty:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if result.get("lock_invalid") and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if attempt < max_retries:
+            time.sleep(max(0.0, retry_delay))
+    result = dict(last_result or {})
+    result["attempts"] = attempts
+    if last_changed:
+        result["ok"] = False
+        result["status"] = "concurrent_modification"
+        result["concurrent_modification"] = True
+        errors = list(result.get("errors") or [])
+        if "concurrent_modification" not in errors:
+            errors.append("concurrent_modification")
+        result["errors"] = errors
+    else:
+        result["concurrent_modification"] = False
+    return result
 
 
 def list_hub_skills(include_provenance: bool = True) -> List[dict]:

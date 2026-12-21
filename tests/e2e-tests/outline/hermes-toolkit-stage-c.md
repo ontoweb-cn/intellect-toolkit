@@ -109,3 +109,7 @@
 ## 6. 质量安全评审修复（2026-12-22 第二轮）
 
 评审 P1/P2 问题已修复并全量回归：staging 快照安装（消除 TOCTOU/强制 bundle↔隔离区 hash 一致）、跨域重定向剥离敏感头、`None` 响应安全处理、回滚备份完整性+重扫校验、provenance/metadata/审计脱敏与限界、manifest 失败上抛与严格 verify、backfill 原子侧车、profile 锁栈/入口整体加锁、更新前 symlink 检查。回归：pytest **77 passed, 1 skipped**（Stage C 行为测试 24）、Stage C 24/24、Stage B 20/20、Stage A 17/17、发布冒烟 PASS；无 `uv.lock`。详细见回归记录 §7、报告 §7、Spec §11、手册 §10。
+
+## 7. verify/list 并发重试加固（方案 1，2026-12-22）
+
+R6-C-08 已按方案 1 收敛：verify/list 增加只读指纹复核与重试，瞬时漂移自动稳定；持续并发返回明确 `concurrent_modification`（保留 `attempts/items/summary`），不伪造篡改分类、不写盘、不联网。`tests/test_skills_supply_chain.py` 增至 28 行为用例；全量 pytest **81 passed, 1 skipped**；Stage C 夹具 **24/24 PASS**；无 `uv.lock`。详见回归记录 §8、Spec §12、报告 §8、手册 §11。

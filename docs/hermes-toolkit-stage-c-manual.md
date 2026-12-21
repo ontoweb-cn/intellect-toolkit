@@ -179,3 +179,13 @@
 - **持久化与锁**：manifest 写入失败不再吞掉；`verify_synced_skills` 严格解析 manifest（64-hex、重复键）并返回 `manifest_invalid/manifest_unreadable`；`skill_names=[]` 按空集校验；optional backfill 侧车改原子写、失败跳过；profile 锁按 lock 路径可重入且支持同线程不同 profile 嵌套；`restore_official_optional_skill`/`reset_bundled_skill` 整体持有 profile 锁；更新重构 bundle 前先检查隔离区 symlink。
 - **测试**：`tests/test_skills_supply_chain.py` 24 行为用例；全量 pytest 77 passed/1 skipped；Stage C 24/24、Stage B 20/20、Stage A 17/17、发布冒烟 PASS。
 - **新增 R6-C-08**：为保持 verify/list 零写盘，不 acquire profile 锁；并发变更瞬间可能观察到短暂漂移，重跑稳定。
+
+## 11. verify/list 并发重试与 `concurrent_modification` 语义（方案 1，2026-12-22）
+
+- **零写盘/无锁**：`verify_hub_skills`、`hub_status_report`/`list_hub_skills`、`verify_synced_skills` 仍不创建 `.hub/.skills.lock`、不写任何文件、不联网；不阻塞写操作。
+- **指纹复核**：每次尝试前/后记录 `lock.json`（hub）或 `.bundled_manifest`（sync）的只读指纹 `(size, mtime_ns, inode)`；若结果 `ok` 且指纹未变则立即返回。
+- **自动重试**：遇到瞬时漂移（`missing/hash_mismatch/lock_tampered/provenance_mismatch/manifest_mismatch/...`）或指纹变化时，短暂退避后重试（默认最多重试 2 次、间隔 0.05s；可通过 `max_retries`/`retry_delay` 调整）。
+- **稳定失败**：重试后仍为稳定漂移则按真实分类返回（如 `hash_mismatch`/`missing`/`provenance_mismatch`），不会把真实篡改误记为并发；`lock_invalid`/`manifest_invalid`/`manifest_unreadable` 在指纹稳定时立即返回。
+- **持续并发**：最终一次尝试仍检测到 lock/manifest 指纹变化时，返回 `ok: false`、`status: "concurrent_modification"`、`concurrent_modification: true`，`errors` 含 `concurrent_modification`（并保留 `items`/`summary`/`attempts` 便于诊断）；`verify_synced_skills` 遇到 hub 并发状态时也会显式标明并重试。
+- 返回结构新增 `attempts`（实际尝试次数）与 `concurrent_modification`（bool）。`hub_status_report` 稳定漂移条目保持既有输出语义（`ok: true` + 条目状态），仅并发未稳定时置 `ok: false/status: concurrent_modification`。
+- **R6-C-08 更新**：由“无锁可能瞬时漂移”收敛为“自动重试+指纹复核；持续并发返回明确 `concurrent_modification`，调用方应短暂重试/退避”；仍不提供严格线性一致快照（只读零写盘契约），但不再把瞬时并发误判为篡改。

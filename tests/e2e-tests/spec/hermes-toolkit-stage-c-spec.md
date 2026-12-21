@@ -184,3 +184,10 @@
 7. 新增残余 R6-C-08：为保持只读零写盘，verify/list 不加 profile 文件锁；并发变更瞬间可能观察到短暂漂移，重跑稳定。
 
 证据与详细映射见 `tests/e2e-tests/results/hermes-toolkit-stage-c/regression-2026-12-22.md` §7；报告见 `tests/e2e-tests/reports/REPORT-hermes-toolkit-stage-c-2026-12-22.md` §7。
+
+## 12. verify/list 并发重试加固（R6-C-08 收敛，2026-12-22）
+
+- 按方案 1 实现：`verify_hub_skills`、`hub_status_report`/`list_hub_skills`、`verify_synced_skills` 增加只读指纹复核（lock.json/.bundled_manifest 的 size+mtime_ns+inode）与短暂退避重试（默认 2 次重试/0.05s，可调 `max_retries`/`retry_delay`）；不创建锁文件、不写盘、不联网。
+- 稳定失败保留真实分类（`hash_mismatch/missing/provenance_mismatch/...`、`lock_invalid/manifest_invalid/manifest_unreadable` 立即返回）；最终仍检测到指纹变化返回 `ok:false`、`status:"concurrent_modification"`、`concurrent_modification:true`，并输出 `attempts`/`items`/`summary`；`verify_synced_skills` 对 hub 并发状态显式合并处理。
+- 测试扩充至 **28** 行为用例（新增瞬时漂移重试、持续并发 `concurrent_modification`、sync 重试、真实线程并发更新+verify 稳定测试）；全量 pytest **81 passed, 1 skipped**；Stage C 夹具 **24/24 PASS**；无 `uv.lock`。
+- R6-C-08 更新：持续并发不再笼统报 `hash_mismatch`，而是明确 `concurrent_modification`（调用方退避重试）；零写盘约束下仍不提供严格线性一致快照。

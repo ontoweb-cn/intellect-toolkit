@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from intellect_toolkit.intellect_constants import get_bundled_skills_dir, get_intellect_home, get_intellect_home_override, get_optional_skills_dir
@@ -654,8 +655,19 @@ def _rmtree_writable(path: Path) -> None:
     shutil.rmtree(path, onerror=_on_error)
 
 
-def verify_synced_skills(skill_names: List[str] | None = None, *, include_hub: bool = True) -> dict:
-    """Read-only verification of manifest/bundled/hub integrity (no writes/network)."""
+VERIFY_MAX_RETRIES = 2
+VERIFY_RETRY_DELAY = 0.05
+
+
+def _path_fingerprint(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0))
+    except OSError:
+        return None
+
+
+def _verify_synced_skills_once(skill_names: List[str] | None = None, *, include_hub: bool = True) -> dict:
     skills_dir = _skills_dir()
     manifest_path = _manifest_file()
     bundled_dir = _get_bundled_dir()
@@ -720,6 +732,14 @@ def verify_synced_skills(skill_names: List[str] | None = None, *, include_hub: b
                 "errors": ["lock_invalid"],
             })
             errors.append("hub:lock_invalid")
+        elif hub.get("status") == "concurrent_modification":
+            items.append({
+                "name": "*",
+                "kind": "hub",
+                "status": "concurrent_modification",
+                "errors": ["concurrent_modification"],
+            })
+            errors.append("hub:concurrent_modification")
         else:
             for entry in hub.get("items", []):
                 if name_filter is not None and entry.get("name") not in name_filter:
@@ -750,6 +770,52 @@ def verify_synced_skills(skill_names: List[str] | None = None, *, include_hub: b
             "failed": sum(1 for item in items if item.get("status") != "ok"),
         },
     }
+
+
+def verify_synced_skills(
+    skill_names: List[str] | None = None,
+    *,
+    include_hub: bool = True,
+    max_retries: int = VERIFY_MAX_RETRIES,
+    retry_delay: float = VERIFY_RETRY_DELAY,
+) -> dict:
+    """Read-only verification with transient-drift retry (no writes/network)."""
+    manifest_path = _manifest_file()
+    max_retries = max(0, int(max_retries))
+    attempts = 0
+    last_result = None
+    last_changed = False
+    for attempt in range(max_retries + 1):
+        attempts = attempt + 1
+        fp_before = _path_fingerprint(manifest_path)
+        result = _verify_synced_skills_once(skill_names, include_hub=include_hub)
+        fp_after = _path_fingerprint(manifest_path)
+        changed = fp_before != fp_after
+        last_result = result
+        last_changed = changed
+        if result.get("ok") and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if result.get("manifest_status") in {"manifest_invalid", "manifest_unreadable"} and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if attempt < max_retries:
+            time.sleep(max(0.0, retry_delay))
+    result = dict(last_result or {})
+    result["attempts"] = attempts
+    if last_changed:
+        result["ok"] = False
+        result["status"] = "concurrent_modification"
+        result["concurrent_modification"] = True
+        errors = list(result.get("errors") or [])
+        if "concurrent_modification" not in errors:
+            errors.append("concurrent_modification")
+        result["errors"] = errors
+    else:
+        result["concurrent_modification"] = False
+    return result
 
 
 def reset_bundled_skill(name: str, restore: bool = False) -> dict:

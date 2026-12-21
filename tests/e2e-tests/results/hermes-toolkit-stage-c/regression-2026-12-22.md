@@ -99,3 +99,11 @@
 - Stage A `release_smoke.sh` → **PASS**（9/9 汇总）；`py_compile` PASS；无 `uv.lock` 残留。
 
 新增残余：R6-C-08：`verify_hub_skills`/`verify_synced_skills`/列表为保持只读零写盘未 acquire profile 文件锁；并发 install/update 进行中的瞬时快照可能出现短暂的 missing/hash_mismatch，重跑即可回报稳定状态（锁内旧状态仍受原子写保护）。
+
+## 8. verify/list 并发重试加固（方案 1，2026-12-22）
+
+- `tools/skills_hub.py`：新增 `VERIFY_MAX_RETRIES=2`/`VERIFY_RETRY_DELAY=0.05`、只读 `_path_fingerprint`（size/mtime_ns/inode）、`_verify_hub_skills_once`/`_hub_status_report_once`；`verify_hub_skills`/`hub_status_report`（及 `list_hub_skills`）对瞬时漂移或 lock 指纹变化自动退避重试；稳定漂移按原状态返回，lock 损坏稳定立即返回；最终仍检测到指纹变化返回 `ok:false/status:concurrent_modification/concurrent_modification:true` 并保留 `attempts/items/summary`。
+- `tools/skills_sync.py`：`verify_synced_skills` 同样基于 manifest 指纹重试；`manifest_invalid/manifest_unreadable` 稳定立即返回；hub 子校验返回 `concurrent_modification` 时显式合并并按并发处理；新增 `attempts`/`concurrent_modification` 输出；保持 `read_only:true`、`network:false`、零写盘、无 profile 锁创建。
+- 测试（`tests/test_skills_supply_chain.py` 增至 **28**）：`test_verify_hub_retries_transient_drift_and_status_retries`、`test_verify_and_status_report_concurrent_modification`、`test_verify_synced_retries_and_concurrent_modification`、`test_concurrent_update_and_verify_stabilizes`（真实线程并发 5 次更新期间反复 verify，结束后稳定 `ok:true`）。
+- 回归：全量 pytest **81 passed, 1 skipped**；Stage C 夹具 **24/24 PASS**；`py_compile` PASS；无 `uv.lock`。
+- R6-C-08 更新：瞬时漂移已由重试/指纹复核缓解；持续并发（每次尝试指纹都变）返回明确 `concurrent_modification`，调用方需退避重试；仍不提供严格线性一致快照（不创建锁文件的零写盘约束）。

@@ -705,3 +705,139 @@ def test_nested_profile_lock_different_profiles_no_deadlock(tmp_path: Path, monk
             assert (tmp_path / "pb" / "skills" / ".hub" / ".skills.lock").exists()
         monkeypatch.setenv("INTELLECT_HOME", str(home_a))
     _ = home_a
+
+
+def test_verify_hub_retries_transient_drift_and_status_retries(tmp_path: Path, monkeypatch):
+    import tools.skills_hub as hub
+
+    _home(tmp_path, monkeypatch)
+    _install(home := tmp_path / "home", "e2e_retry", "Body")
+    real = hub._inspect_hub_entry
+    calls = []
+
+    def flaky(name, entry, *, include_provenance=True):
+        calls.append(name)
+        if len(calls) == 1:
+            return {"name": name, "status": "missing", "errors": ["missing"]}
+        return real(name, entry, include_provenance=include_provenance)
+
+    monkeypatch.setattr(hub, "_inspect_hub_entry", flaky)
+    out = hub.verify_hub_skills(max_retries=2, retry_delay=0)
+    assert out["ok"] is True and out["attempts"] >= 2 and out["concurrent_modification"] is False
+    assert len(calls) >= 2
+
+    calls.clear()
+    monkeypatch.setattr(hub, "_inspect_hub_entry", lambda name, entry, *, include_provenance=True: (
+        calls.append(name) or ({"name": name, "status": "missing", "errors": ["missing"]} if len(calls) == 1 else real(name, entry, include_provenance=include_provenance))
+    ))
+    status = hub.hub_status_report(max_retries=2, retry_delay=0)
+    assert status["ok"] is True and status["attempts"] >= 2
+    assert status["items"][0]["status"] == "ok"
+
+
+def test_verify_and_status_report_concurrent_modification(tmp_path: Path, monkeypatch):
+    import tools.skills_hub as hub
+
+    _home(tmp_path, monkeypatch)
+    _install(tmp_path / "home", "e2e_conc2", "Body")
+    monkeypatch.setattr(
+        hub, "_inspect_hub_entry",
+        lambda name, entry, *, include_provenance=True: {"name": name, "status": "missing", "errors": ["missing"]},
+    )
+    counter = {"n": 0}
+
+    def moving_fp(path):
+        counter["n"] += 1
+        return (counter["n"], 0, 0)
+
+    monkeypatch.setattr(hub, "_path_fingerprint", moving_fp)
+    out = hub.verify_hub_skills(max_retries=2, retry_delay=0)
+    assert out["ok"] is False
+    assert out["status"] == "concurrent_modification"
+    assert out["concurrent_modification"] is True
+    assert out["attempts"] == 3
+    assert "concurrent_modification" in out["errors"]
+
+    counter["n"] = 0
+    status = hub.hub_status_report(max_retries=2, retry_delay=0)
+    assert status["ok"] is False
+    assert status["status"] == "concurrent_modification"
+    assert status["concurrent_modification"] is True
+
+
+def test_verify_synced_retries_and_concurrent_modification(tmp_path: Path, monkeypatch):
+    import tools.skills_sync as sync
+
+    _home(tmp_path, monkeypatch)
+    bundled = tmp_path / "bundled_retry"
+    skill = bundled / "e2e_retry_b"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: e2e_retry_b\ndescription: d\n---\n\nV1\n")
+    monkeypatch.setenv("INTELLECT_BUNDLED_SKILLS", str(bundled))
+    sync.sync_skills(quiet=True)
+
+    real_once = sync._verify_synced_skills_once
+    calls = []
+
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            return {
+                "ok": False, "status": "drift", "read_only": True, "network": False,
+                "manifest_status": "ok",
+                "items": [{"name": "e2e_retry_b", "kind": "bundled", "status": "missing", "errors": ["missing"]}],
+                "errors": ["e2e_retry_b:missing"], "summary": {"total": 1, "ok": 0, "failed": 1},
+            }
+        return real_once(*a, **k)
+
+    monkeypatch.setattr(sync, "_verify_synced_skills_once", flaky)
+    out = sync.verify_synced_skills(max_retries=2, retry_delay=0)
+    assert out["ok"] is True and out["attempts"] >= 2 and out["concurrent_modification"] is False
+
+    monkeypatch.setattr(sync, "_verify_synced_skills_once", lambda *a, **k: {
+        "ok": False, "status": "drift", "read_only": True, "network": False,
+        "manifest_status": "ok", "items": [{"name": "x", "status": "missing"}],
+        "errors": ["x:missing"], "summary": {},
+    })
+    counter = {"n": 0}
+
+    def moving_fp(path):
+        counter["n"] += 1
+        return (counter["n"], 0, 0)
+
+    monkeypatch.setattr(sync, "_path_fingerprint", moving_fp)
+    out2 = sync.verify_synced_skills(max_retries=2, retry_delay=0)
+    assert out2["ok"] is False
+    assert out2["status"] == "concurrent_modification"
+    assert out2["concurrent_modification"] is True
+    assert out2["attempts"] == 3
+
+
+def test_concurrent_update_and_verify_stabilizes(tmp_path: Path, monkeypatch):
+    import time
+    import tools.skills_hub as hub
+
+    _home(tmp_path, monkeypatch)
+    dst, _ = _install(tmp_path / "home", "e2e_realconc", "V0")
+    errors = []
+
+    def updater():
+        try:
+            for i in range(1, 6):
+                q = hub.quarantine_bundle(_bundle("e2e_realconc", f"V{i}"))
+                hub.update_skill_from_quarantine("e2e_realconc", q)
+        except Exception as exc:  # pragma: no cover - surfaced by assertion
+            errors.append(exc)
+
+    t = threading.Thread(target=updater)
+    t.start()
+    while t.is_alive():
+        out = hub.verify_hub_skills(max_retries=2, retry_delay=0.005)
+        assert isinstance(out, dict)
+        assert "ok" in out and "status" in out
+        time.sleep(0.001)
+    t.join()
+    assert not errors
+    final = hub.verify_hub_skills()
+    assert final["ok"] is True
+    assert "V5" in (dst / "SKILL.md").read_text()

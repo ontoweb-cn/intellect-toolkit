@@ -93,3 +93,9 @@ rm -f uv.lock
 - **新增残余 R6-C-08**：verify/list 为保持零写盘不 acquire profile 锁，并发变更瞬间可能出现短暂漂移，重跑稳定。
 
 当前改动仍保留在工作区，未 commit/push。
+
+## 8. verify/list 并发重试加固（方案 1，2026-12-22）
+
+- 针对 R6-C-08 实现只读指纹复核 + 短暂退避重试：`verify_hub_skills`/`hub_status_report`/`list_hub_skills` 复核 `lock.json` 指纹，`verify_synced_skills` 复核 `.bundled_manifest` 指纹；稳定漂移保留真实分类，持续并发返回 `ok:false/status:"concurrent_modification"/concurrent_modification:true` 并保留 `attempts/items/summary`；保持零写盘、不创建锁文件、不联网、不阻塞写操作。
+- 测试增至 **28** 个 Stage C 行为用例（含瞬时重试、持续并发状态、sync 重试、真实线程并发更新+verify 稳定验证）；全量 pytest **81 passed, 1 skipped**；Stage C 夹具 **24/24 PASS**；无 `uv.lock` 残留。
+- R6-C-08 收敛为：持续并发时调用方需退避重试；零写盘约束下仍不提供严格线性一致快照。详细映射见回归记录 §8、Spec §12、手册 §11。
