@@ -2625,6 +2625,7 @@ def _handle_terminal(args, **kw):
 
 registry.register(
     name="terminal",
+    risk_level="high", side_effect="exec", capabilities=["exec", "write"],
     toolset="terminal",
     schema=TERMINAL_SCHEMA,
     handler=_handle_terminal,

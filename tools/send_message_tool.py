@@ -1793,6 +1793,7 @@ from tools.registry import registry, tool_error
 
 registry.register(
     name="send_message",
+    risk_level="medium", side_effect="external_message", capabilities=["message"],
     toolset="messaging",
     schema=SEND_MESSAGE_SCHEMA,
     handler=send_message_tool,

@@ -1,0 +1,47 @@
+=== Stage A TK-01 元数据/上下文 (2026-12-21T14:56:21Z) ===
+--- 基线：工具数量/旧测试 ---
+INFO add_decision: Id::<PubGrubPackage>(0) @ 0a0.dev0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(1) @ 0.8.20 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(2) @ 0.8.20 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(3) @ 0.8.20 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(6) @ 6.2.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(4) @ 0.29.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(5) @ 0.29.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(15) @ 0.29.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(7) @ 7.2.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(8) @ 1.2.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(9) @ 6.0.5 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(10) @ 2.34.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(11) @ 15.0.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(12) @ 8.4.2 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(13) @ 2.4.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(14) @ 4.0.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(16) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(17) @ 2026.11.20 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(18) @ 1.0.9 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(19) @ 3.22 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(20) @ 1.0.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(21) @ 3.5.3 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(22) @ 2.8.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(23) @ 0.4.6 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(24) @ 0.4.6 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(33) @ 0.4.6 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(25) @ 2.3.1 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(26) @ 26.4 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(27) @ 1.7.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(28) @ 2.21.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(29) @ 2026.6 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(30) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(31) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(34) @ 4.16.0 without checking dependencies    
+INFO add_decision: Id::<PubGrubPackage>(32) @ 0.16.0 without checking dependencies    
+registered_tools= 75
+CHECK tk01_tool_count_baseline_75=PASS
+...s.........................                                            [100%]
+28 passed, 1 skipped in 0.41s
+CHECK tk01_existing_tests=PASS
+--- 目标能力检查 ---
+CHECK tk01_metadata_fields_in_registry=PASS
+CHECK tk01_describe_tools_exists=PASS
+CHECK tk01_tool_call_context_exists=PASS
+CHECK tk01_dangerous_tools_explicit_metadata=PASS

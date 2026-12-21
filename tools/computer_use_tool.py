@@ -18,6 +18,7 @@ from tools.registry import registry
 
 registry.register(
     name="computer_use",
+    risk_level="high", side_effect="ui_control", capabilities=["computer_use"],
     toolset="computer_use",
     schema=COMPUTER_USE_SCHEMA,
     handler=lambda args, **kw: handle_computer_use(args, **kw),

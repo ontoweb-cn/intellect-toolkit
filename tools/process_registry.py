@@ -1607,6 +1607,7 @@ def _handle_process(args, **kw):
 
 registry.register(
     name="process",
+    risk_level="medium", side_effect="process", capabilities=["process"],
     toolset="terminal",
     schema=PROCESS_SCHEMA,
     handler=_handle_process,

@@ -1821,6 +1821,7 @@ from tools.registry import registry, tool_error
 
 registry.register(
     name="execute_code",
+    risk_level="high", side_effect="exec", capabilities=["exec", "write"],
     toolset="code_execution",
     schema=EXECUTE_CODE_SCHEMA,
     handler=lambda args, **kw: execute_code(

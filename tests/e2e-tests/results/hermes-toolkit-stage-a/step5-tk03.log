@@ -1,0 +1,9 @@
+=== Stage A TK-03 插件清单 2.0/准入 (2026-12-21T14:56:22Z) ===
+--- 基线 ---
+plugin_host_parse_manifest_available= True
+CHECK tk03_legacy_plugin_parse_present=PASS
+--- 目标能力检查 ---
+CHECK tk03_manifest_v2_fields_present=PASS
+CHECK tk03_validator_module_exists=PASS
+CHECK tk03_bundled_plugin_yaml_v2=PASS
+CHECK tk03_validator_wired=PASS

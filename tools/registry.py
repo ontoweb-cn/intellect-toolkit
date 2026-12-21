@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import threading
+import contextvars
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set
@@ -175,6 +176,80 @@ def discover_builtin_tools(tools_dir: Optional[Path] = None) -> List[str]:
     return imported
 
 
+class ToolCallContext:
+    """Host-provided call context (never extracted from model arguments)."""
+
+    __slots__ = (
+        "tenant_id", "profile", "member_id", "team_id", "project_id",
+        "session_id", "run_id", "client_id",
+    )
+
+    def __init__(self, tenant_id=None, profile=None, member_id=None, team_id=None,
+                 project_id=None, session_id=None, run_id=None, client_id=None):
+        self.tenant_id = tenant_id
+        self.profile = profile
+        self.member_id = member_id
+        self.team_id = team_id
+        self.project_id = project_id
+        self.session_id = session_id
+        self.run_id = run_id
+        self.client_id = client_id
+
+    def has(self, field: str) -> bool:
+        return bool(getattr(self, field, None))
+
+    def to_dict(self) -> dict:
+        return {name: getattr(self, name) for name in self.__slots__}
+
+    @classmethod
+    def from_meta(cls, meta: dict | None):
+        """Build a context strictly from host-provided MCP `_meta.intellect`.
+
+        Only known string fields (length <= 256) are accepted; identity is
+        never read from model arguments.
+        """
+        if not isinstance(meta, dict):
+            return None
+        allowed = (
+            "tenant_id", "profile", "member_id", "team_id", "project_id",
+            "session_id", "run_id", "client_id",
+        )
+        data = {}
+        for key in allowed:
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip() and len(val) <= 256:
+                data[key] = val.strip()
+        task_id = meta.get("task_id")
+        if "run_id" not in data and isinstance(task_id, str) and 0 < len(task_id) <= 256:
+            data["run_id"] = task_id.strip()
+        if not data:
+            return None
+        return cls(**data)
+
+
+_current_tool_context = contextvars.ContextVar("tool_call_context", default=None)
+
+
+def get_current_tool_call_context():
+    return _current_tool_context.get()
+
+
+def set_current_tool_call_context(context):
+    return _current_tool_context.set(context)
+
+
+def reset_current_tool_call_context(token) -> None:
+    _current_tool_context.reset(token)
+
+
+def resolve_toolset_with_override(toolset: str, config_override: Optional[dict] = None) -> str:
+    """Pure toolsets override resolver (Stage A config override compatibility)."""
+    if not config_override:
+        return toolset
+    value = config_override.get(toolset)
+    return value if isinstance(value, str) and value else toolset
+
+
 class ToolEntry:
     """Metadata for a single registered tool."""
 
@@ -182,11 +257,16 @@ class ToolEntry:
         "name", "toolset", "schema", "handler", "check_fn",
         "requires_env", "is_async", "description", "emoji",
         "max_result_size_chars", "dynamic_schema_overrides",
+        "capabilities", "side_effect", "cost", "risk_level",
+        "requires_scope", "schema_version", "default_enabled",
     )
 
     def __init__(self, name, toolset, schema, handler, check_fn,
                  requires_env, is_async, description, emoji,
-                 max_result_size_chars=None, dynamic_schema_overrides=None):
+                 max_result_size_chars=None, dynamic_schema_overrides=None,
+                 capabilities=None, side_effect="unknown", cost="unknown",
+                 risk_level="unknown", requires_scope=None,
+                 schema_version="1", default_enabled=True):
         self.name = name
         self.toolset = toolset
         self.schema = schema
@@ -198,13 +278,15 @@ class ToolEntry:
         self.emoji = emoji
         self.max_result_size_chars = max_result_size_chars
         # Optional zero-arg callable returning a dict of schema overrides
-        # applied at get_definitions() time. Use for fields that depend on
-        # runtime config (e.g. delegate_task's description must reflect the
-        # user's current delegation.max_concurrent_children / max_spawn_depth
-        # so the model isn't told the wrong limits). The callable is invoked
-        # on every get_definitions() call; results are merged shallow on top
-        # of the base schema before the {"type": "function", ...} wrap.
+        # applied at get_definitions() time.
         self.dynamic_schema_overrides = dynamic_schema_overrides
+        self.capabilities = list(capabilities or [])
+        self.side_effect = side_effect if side_effect else "unknown"
+        self.cost = cost if cost else "unknown"
+        self.risk_level = risk_level if risk_level else "unknown"
+        self.requires_scope = list(requires_scope or [])
+        self.schema_version = schema_version or "1"
+        self.default_enabled = bool(default_enabled)
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +428,13 @@ class ToolRegistry:
         max_result_size_chars: int | float | None = None,
         dynamic_schema_overrides: Callable = None,
         override: bool = False,
+        capabilities: list = None,
+        side_effect: str = "unknown",
+        cost: str = "unknown",
+        risk_level: str = "unknown",
+        requires_scope: list = None,
+        schema_version: str = "1",
+        default_enabled: bool = True,
     ):
         """Register a tool.  Called at module-import time by each tool file.
 
@@ -400,6 +489,13 @@ class ToolRegistry:
                 emoji=emoji,
                 max_result_size_chars=max_result_size_chars,
                 dynamic_schema_overrides=dynamic_schema_overrides,
+                capabilities=capabilities,
+                side_effect=side_effect,
+                cost=cost,
+                risk_level=risk_level,
+                requires_scope=requires_scope,
+                schema_version=schema_version,
+                default_enabled=default_enabled,
             )
             if check_fn and toolset not in self._toolset_checks:
                 self._toolset_checks[toolset] = check_fn
@@ -485,19 +581,59 @@ class ToolRegistry:
         return result
 
     # ------------------------------------------------------------------
+    # Describe tools (Stage A TK-01)
+    # ------------------------------------------------------------------
+
+    def _context_satisfies(self, entry: ToolEntry, context: ToolCallContext | None) -> bool:
+        if not entry.requires_scope:
+            return True
+        if context is None:
+            return False
+        return all(context.has(field) for field in entry.requires_scope)
+
+    def describe_tools(self, toolset: str | None = None,
+                       context: ToolCallContext | None = None) -> dict:
+        """Stable metadata snapshot for host consumption (T-10 contract)."""
+        tools = []
+        for entry in sorted(self._snapshot_entries(), key=lambda e: e.name):
+            if not entry.default_enabled:
+                continue
+            if toolset is not None and entry.toolset != toolset:
+                continue
+            if not self._context_satisfies(entry, context):
+                continue
+            tools.append({
+                "name": entry.name,
+                "toolset": entry.toolset,
+                "description": entry.description,
+                "schema_version": entry.schema_version,
+                "risk_level": entry.risk_level or "unknown",
+                "capabilities": list(entry.capabilities),
+                "cost": entry.cost or "unknown",
+                "side_effect": entry.side_effect or "unknown",
+                "requires_scope": list(entry.requires_scope),
+                "default_enabled": entry.default_enabled,
+                "parameters": entry.schema.get("parameters", {}),
+            })
+        return {"schema_version": "1", "tools": tools}
+
+    # ------------------------------------------------------------------
     # Dispatch
     # ------------------------------------------------------------------
 
-    def dispatch(self, name: str, args: dict, **kwargs) -> str:
-        """Execute a tool handler by name.
-
-        * Async handlers are bridged automatically via ``_run_async()``.
-        * All exceptions are caught and returned as ``{"error": "..."}``
-          for consistent error format.
-        """
+    def dispatch(self, name: str, args: dict, context: ToolCallContext | None = None,
+                 **kwargs) -> str:
+        """Execute a tool handler by name with host-provided context."""
         entry = self.get_entry(name)
         if not entry:
             return json.dumps({"error": f"Unknown tool: {name}"})
+        if not self._context_satisfies(entry, context):
+            return json.dumps({
+                "error": "SCOPE_CONTEXT_REQUIRED",
+                "code": "SCOPE_CONTEXT_REQUIRED",
+                "tool": name,
+            })
+        token = _current_tool_context.set(context)
         try:
             if entry.is_async:
                 from model_tools import _run_async
@@ -515,6 +651,8 @@ class ToolRegistry:
             except Exception:
                 sanitized = raw  # defensive: never let the sanitizer block error propagation
             return json.dumps({"error": sanitized})
+        finally:
+            _current_tool_context.reset(token)
 
     # ------------------------------------------------------------------
     # Query helpers  (replace redundant dicts in model_tools.py)

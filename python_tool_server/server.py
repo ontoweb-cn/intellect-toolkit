@@ -133,12 +133,72 @@ class MCPToolServer:
                 "name": name,
                 "description": description,
                 "inputSchema": input_schema,
+                "_meta": {
+                    "intellect": {
+                        "schema_version": entry.schema_version,
+                        "risk_level": entry.risk_level,
+                        "capabilities": list(entry.capabilities),
+                        "cost": entry.cost,
+                        "side_effect": entry.side_effect,
+                        "requires_scope": list(entry.requires_scope),
+                        "default_enabled": entry.default_enabled,
+                    }
+                },
             }
             self._tools[name] = {
                 "mcp_spec": mcp_tool,
                 "handler": entry.handler,
                 "is_async": entry.is_async,
+                "requires_scope": list(entry.requires_scope),
             }
+
+        # Stage A: expose metadata/auto_load host helpers over MCP without
+        # increasing the registry tool count.
+        if not self._toolset_filter or "meta" in self._toolset_filter:
+            try:
+                def _describe_tools_handler(args, context=None, **kwargs):
+                    from tools.registry import registry
+                    toolset = args.get("toolset") if isinstance(args, dict) else None
+                    return json.dumps(registry.describe_tools(toolset=toolset, context=context))
+
+                def _auto_load_handler(args, context=None, **kwargs):
+                    # Host-only policy: never accept `config`/`allow_external`
+                    # from model-controlled tool arguments. Config comes from
+                    # the host-controlled env `INTELLECT_AUTO_LOAD_CONFIG`.
+                    import os as _os
+                    from tools.skills_tool import resolve_auto_load_skills
+                    cfg = None
+                    raw_cfg = _os.environ.get("INTELLECT_AUTO_LOAD_CONFIG")
+                    if raw_cfg:
+                        try:
+                            cfg = json.loads(raw_cfg)
+                        except Exception:
+                            cfg = None
+                    return json.dumps(resolve_auto_load_skills(
+                        context.to_dict() if context is not None else {},
+                        config=cfg,
+                    ))
+
+                for meta_name, meta_desc, meta_handler in (
+                    ("describe_tools", "Return stable tool metadata snapshot", _describe_tools_handler),
+                    ("resolve_auto_load_skills", "Resolve configured auto_load skills for host context", _auto_load_handler),
+                ):
+                    self._tools[meta_name] = {
+                        "mcp_spec": {
+                            "name": meta_name,
+                            "description": meta_desc,
+                            "inputSchema": {"type": "object", "properties": {}},
+                            "_meta": {"intellect": {"schema_version": "1", "risk_level": "low",
+                                                    "capabilities": ["meta"], "cost": "unknown",
+                                                    "side_effect": "none", "requires_scope": [],
+                                                    "default_enabled": True}},
+                        },
+                        "handler": meta_handler,
+                        "is_async": False,
+                        "requires_scope": [],
+                    }
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("meta tool registration skipped: %s", exc)
 
         if self._withheld:
             logger.warning(
@@ -309,20 +369,50 @@ class MCPToolServer:
             meta = params.get("_meta", {})
             context = meta.get("intellect", {}) if isinstance(meta, dict) else {}
             task_id = context.get("task_id") if isinstance(context, dict) else None
+            from tools.registry import (
+                ToolCallContext,
+                reset_current_tool_call_context,
+                set_current_tool_call_context,
+            )
+            ctx_obj = ToolCallContext.from_meta(context if isinstance(context, dict) else None)
+            requires_scope = tool.get("requires_scope") or []
+            if requires_scope and (
+                ctx_obj is None or not all(ctx_obj.has(f) for f in requires_scope)
+            ):
+                return {
+                    "content": [{"type": "text", "text": json.dumps({
+                        "error": "SCOPE_CONTEXT_REQUIRED",
+                        "code": "SCOPE_CONTEXT_REQUIRED",
+                        "tool": name,
+                    })}],
+                    "isError": True,
+                }
             kwargs = {}
+            signature = inspect.signature(handler)
+            if ctx_obj is not None and (
+                "context" in signature.parameters
+                or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in signature.parameters.values()
+                )
+            ):
+                kwargs["context"] = ctx_obj
             if isinstance(task_id, str) and 0 < len(task_id) <= 256:
-                signature = inspect.signature(handler)
                 if "task_id" in signature.parameters or any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values()
                 ):
                     kwargs["task_id"] = task_id
 
-            if is_async:
-                # Run async handler synchronously in the event loop
-                import asyncio
-                result = asyncio.run(handler(arguments, **kwargs))
-            else:
-                result = handler(arguments, **kwargs)
+            token = set_current_tool_call_context(ctx_obj)
+            try:
+                if is_async:
+                    # Run async handler synchronously in the event loop
+                    import asyncio
+                    result = asyncio.run(handler(arguments, **kwargs))
+                else:
+                    result = handler(arguments, **kwargs)
+            finally:
+                reset_current_tool_call_context(token)
 
             if isinstance(result, str):
                 # The tool result is a JSON string (e.g.

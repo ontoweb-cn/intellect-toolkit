@@ -75,6 +75,16 @@ class PluginManifest:
     path: str = ""
     kind: str = "backend"
     key: str = ""
+    # Stage A manifest v2 fields.
+    schema_version: int = 1
+    tier: str = "community"
+    sha256: str = ""
+    capabilities: List[str] = field(default_factory=list)
+    config_schema: dict = field(default_factory=dict)
+    requires_dependencies: List[str] = field(default_factory=list)
+    min_host_version: str = ""
+    data_flow: List[str] = field(default_factory=list)
+    default: bool = True
 
 
 @dataclass
@@ -101,7 +111,15 @@ def _coerce_str_list(value: Any) -> List[str]:
     return [str(v).strip() for v in value if str(v).strip()]
 
 
-def _parse_manifest(manifest_file: Path, plugin_dir: Path, key: str) -> Optional[PluginManifest]:
+def _parse_manifest(
+    manifest_file: Path,
+    plugin_dir: Path,
+    key: str,
+    *,
+    root: Path | None = None,
+    source_default: str = "community",
+    explicit_external: bool = False,
+) -> Optional[PluginManifest]:
     try:
         import yaml
     except ImportError:  # pragma: no cover - pyyaml 是 toolkit 基础依赖
@@ -114,28 +132,47 @@ def _parse_manifest(manifest_file: Path, plugin_dir: Path, key: str) -> Optional
         return None
     if not isinstance(data, dict):
         return None
-    raw_kind = data.get("kind", "backend")
-    kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else "backend"
+    from intellect_toolkit.plugin_validate import validate_plugin_dir
+
+    norm, errors = validate_plugin_dir(
+        plugin_dir,
+        root=root or plugin_dir.parent,
+        explicit_external=explicit_external,
+        source_default=source_default,
+        data=data,
+    )
+    if errors or norm is None:
+        logger.warning(
+            "插件清单校验失败 %s: %s",
+            manifest_file.name,
+            "; ".join(errors or ["invalid manifest"]),
+        )
+        return None
+    kind = norm.get("kind") or "backend"
+    source = "bundled" if norm.get("tier") == "official" else str(norm.get("tier") or "community")
     return PluginManifest(
-        name=str(data.get("name") or plugin_dir.name),
-        version=str(data.get("version", "")),
-        description=str(data.get("description", "")),
-        author=str(data.get("author", "")),
-        requires_env=_coerce_str_list(data.get("requires_env")),
-        provides_tools=_coerce_str_list(data.get("provides_tools")),
-        provides_hooks=(
-            _coerce_str_list(data.get("provides_hooks"))
-            or _coerce_str_list(data.get("hooks"))
-        ),
-        provides_commands=(
-            _coerce_str_list(data.get("provides_commands"))
-            or _coerce_str_list(data.get("commands"))
-        ),
-        legacy_names=_coerce_str_list(data.get("legacy_names")),
-        source="bundled",
+        name=norm.get("name") or plugin_dir.name,
+        version=norm.get("version", ""),
+        description=norm.get("description", ""),
+        author=norm.get("author", ""),
+        requires_env=_coerce_str_list(norm.get("requires_env")),
+        provides_tools=_coerce_str_list(norm.get("provides_tools")),
+        provides_hooks=_coerce_str_list(norm.get("provides_hooks")),
+        provides_commands=_coerce_str_list(norm.get("provides_commands")),
+        legacy_names=_coerce_str_list(norm.get("legacy_names")),
+        source=source,
         path=str(plugin_dir),
-        kind=kind,
+        kind=str(kind),
         key=key,
+        schema_version=int(norm.get("schema_version", 2)),
+        tier=str(norm.get("tier") or "community"),
+        sha256=str(norm.get("sha256") or ""),
+        capabilities=list(norm.get("capabilities") or []),
+        config_schema=dict(norm.get("config_schema") or {}),
+        requires_dependencies=list(norm.get("requires_dependencies") or []),
+        min_host_version=str(norm.get("min_host_version") or ""),
+        data_flow=list(norm.get("data_flow") or []),
+        default=bool(norm.get("default", True)),
     )
 
 
@@ -416,40 +453,78 @@ class MinimalPluginHost:
     def _scan(self, root: Path) -> List[PluginManifest]:
         """支持 flat（``<root>/<name>/plugin.yaml``）与 category
         （``<root>/<category>/<name>/plugin.yaml``）两种布局。"""
+        bundled_root = (Path(__file__).resolve().parent.parent / "plugins").resolve()
+        try:
+            is_bundled = root.resolve() == bundled_root
+        except OSError:
+            is_bundled = False
+        source_default = "bundled" if is_bundled else "community"
         manifests: List[PluginManifest] = []
         for entry in sorted(root.iterdir()):
             if not entry.is_dir() or entry.name.startswith((".", "_")):
                 continue
             flat = entry / "plugin.yaml"
             if flat.is_file():
-                manifest = _parse_manifest(flat, entry, entry.name)
+                manifest = _parse_manifest(
+                    flat, entry, entry.name, root=root, source_default=source_default
+                )
                 if manifest is not None:
                     manifests.append(manifest)
                 continue
             for sub in sorted(entry.iterdir()):
                 nested = sub / "plugin.yaml"
                 if sub.is_dir() and nested.is_file():
-                    manifest = _parse_manifest(nested, sub, f"{entry.name}/{sub.name}")
+                    manifest = _parse_manifest(
+                        nested,
+                        sub,
+                        f"{entry.name}/{sub.name}",
+                        root=root,
+                        source_default=source_default,
+                    )
                     if manifest is not None:
                         manifests.append(manifest)
         return manifests
 
+    @staticmethod
+    def _sanitize_error(exc: Exception, root: Path) -> str:
+        msg = f"{type(exc).__name__}: {exc}"
+        try:
+            msg = msg.replace(str(root.resolve()), "<plugin_root>")
+            msg = msg.replace(str(root), "<plugin_root>")
+        except Exception:
+            pass
+        return msg[:500]
+
+    def _rollback_tools(self, before: Set[str]) -> None:
+        # A failed plugin must not leave partially registered tools/hooks.
+        extra = set(self.tool_names) - before
+        if extra:
+            try:
+                from tools.registry import registry
+                for name in extra:
+                    registry.deregister(name)
+            except Exception:
+                pass
+            self.tool_names.difference_update(extra)
+
     def _load(self, manifest: PluginManifest, root: Path) -> None:
         loaded = LoadedPlugin(manifest=manifest)
         key = manifest.key or manifest.name
+        before = set(self.tool_names)
         try:
             module = self._import_plugin_module(Path(manifest.path), root)
         except ImportError as exc:
             # wheel 未携带该插件的代码，或插件依赖的第三方 SDK 未安装。
             loaded.status = "skipped_not_packaged"
-            loaded.error = str(exc)
-            logger.debug("跳过插件 '%s'：%s", key, exc)
+            loaded.error = self._sanitize_error(exc, root)
+            logger.debug("跳过插件 '%s'：%s", key, loaded.error)
             self.plugins[key] = loaded
             return
         except Exception as exc:  # noqa: BLE001
+            self._rollback_tools(before)
             loaded.status = "failed"
-            loaded.error = str(exc)
-            logger.warning("插件 '%s' 导入失败：%s", key, exc)
+            loaded.error = self._sanitize_error(exc, root)
+            logger.warning("插件 '%s' 导入失败：%s", key, loaded.error)
             self.plugins[key] = loaded
             return
 
@@ -461,13 +536,13 @@ class MinimalPluginHost:
             self.plugins[key] = loaded
             return
 
-        before = set(self.tool_names)
         try:
             register_fn(PluginContext(manifest, self))
         except Exception as exc:  # noqa: BLE001
+            self._rollback_tools(before)
             loaded.status = "failed"
-            loaded.error = str(exc)
-            logger.warning("插件 '%s' 的 register() 失败：%s", key, exc)
+            loaded.error = self._sanitize_error(exc, root)
+            logger.warning("插件 '%s' 的 register() 失败：%s", key, loaded.error)
             self.plugins[key] = loaded
             return
 

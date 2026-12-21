@@ -1637,3 +1637,185 @@ registry.register(
     check_fn=check_skills_requirements,
     emoji="📚",
 )
+
+
+# =============================================================================
+# Stage A TK-06: auto_load resolver (profile/context-scoped, bounded)
+# =============================================================================
+
+DEFAULT_AUTO_LOAD_MAX_CHARS = 4000
+DEFAULT_AUTO_LOAD_MAX_SKILLS = 20
+
+
+def _load_auto_load_config(config=None):
+    if config is not None:
+        return config
+    try:
+        import yaml
+    except Exception:
+        return {}
+    path = os.environ.get("INTELLECT_CONFIG_PATH")
+    if not path:
+        try:
+            home = Path(os.environ.get("INTELLECT_HOME", str(Path.home() / ".intellect")))
+            path = str(home / "config.yaml")
+        except Exception:
+            return {}
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return {}
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.warning("auto_load config load failed: %s", exc)
+        return {}
+
+
+def _find_skill_body_for_auto_load(name: str, context: dict | None = None,
+                                   allow_external: bool = False):
+    try:
+        from intellect_toolkit.agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
+    except Exception:
+        get_external_skills_dirs = lambda: []
+        iter_skill_index_files = None
+    external_dirs = []
+    try:
+        external_dirs = [Path(d).resolve() for d in get_external_skills_dirs()]
+    except Exception:
+        pass
+    dirs = []
+    try:
+        dirs.append((_skills_dir(), False))
+    except Exception:
+        pass
+    for d in external_dirs:
+        dirs.append((d, True))
+    for base, is_external in dirs:
+        base = Path(base)
+        if not base.exists():
+            continue
+        if is_external and not allow_external:
+            continue
+        try:
+            if iter_skill_index_files is not None:
+                skill_files = iter_skill_index_files(base, "SKILL.md")
+            else:
+                skill_files = base.rglob("SKILL.md")
+            for skill_md in skill_files:
+                if skill_md.parent.name != name:
+                    continue
+                text = skill_md.read_text(encoding="utf-8")
+                frontmatter, body = _parse_frontmatter(text)
+                # Fail-closed provenance check: a skill declaring external
+                # source/tier (even if placed under local skills/) requires
+                # explicit host allow_external.
+                fm_source = str(frontmatter.get("source", "") or "").strip().lower()
+                fm_tier = str(frontmatter.get("tier", "") or "").strip().lower()
+                fm_trust = str(frontmatter.get("trust_level", "") or "").strip().lower()
+                is_external_meta = (
+                    fm_tier == "external"
+                    or fm_trust == "external"
+                    or fm_source.startswith(("external:", "external/"))
+                    or fm_source == "external"
+                )
+                if is_external_meta and not allow_external:
+                    continue
+                content = (body or "").strip() or str(frontmatter.get("description", "")).strip()
+                if content:
+                    return content
+        except Exception:
+            continue
+    return None
+
+
+def resolve_auto_load_skills(context: dict | None = None, config=None, max_chars: int | None = None):
+    """Resolve configured auto_load skills for a host context.
+
+    Default config is empty (no auto injection). Entries are stable-sorted by
+    (-priority, name), deduped by name, filtered by enabled/blocked and
+    tenant/profile scope, and bounded by max skills/chars with truncation flags.
+    """
+    context = context or {}
+    cfg = _load_auto_load_config(config)
+    skills_cfg = cfg.get("skills") if isinstance(cfg.get("skills"), dict) else {}
+    raw_entries = cfg.get("auto_load", skills_cfg.get("auto_load", []))
+    if not raw_entries:
+        return {"success": True, "skills": [], "count": 0, "truncated": False, "total_chars": 0}
+    if max_chars is None:
+        max_chars = cfg.get("auto_load_max_chars") or skills_cfg.get("auto_load_max_chars")
+        if max_chars is None:
+            env_val = os.environ.get("INTELLECT_AUTO_LOAD_MAX_CHARS")
+            max_chars = int(env_val) if env_val and env_val.isdigit() else DEFAULT_AUTO_LOAD_MAX_CHARS
+    max_chars = max(0, int(max_chars))
+    max_skills = int(cfg.get("auto_load_max_skills") or DEFAULT_AUTO_LOAD_MAX_SKILLS)
+    ctx_tenant = context.get("tenant_id")
+    ctx_profile = context.get("profile")
+    normalized = []
+    if not isinstance(raw_entries, (list, tuple)):
+        return {"success": True, "skills": [], "count": 0, "truncated": False, "total_chars": 0}
+    for item in raw_entries:
+        if isinstance(item, str):
+            entry = {"name": item}
+        elif isinstance(item, dict):
+            entry = dict(item)
+        else:
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        if entry.get("enabled", True) is False or entry.get("blocked", False) is True:
+            continue
+        ent_tenant = entry.get("tenant_id")
+        if ent_tenant and ent_tenant != ctx_tenant:
+            continue
+        ent_profile = entry.get("profile")
+        if ent_profile and ent_profile != ctx_profile:
+            continue
+        try:
+            priority = int(entry.get("priority", 0) or 0)
+        except Exception:
+            priority = 0
+        normalized.append((name, priority, entry))
+    normalized.sort(key=lambda pair: (-pair[1], pair[0]))
+    seen = set()
+    selected = []
+    for name, _priority, entry in normalized:
+        if name in seen:
+            continue
+        seen.add(name)
+        selected.append((name, entry))
+        if len(selected) >= max_skills:
+            break
+    out = []
+    used = 0
+    any_truncated = False
+    default_allow_external = bool(cfg.get("allow_external", skills_cfg.get("allow_external", False)))
+    for name, entry in selected:
+        allow_external = bool(entry.get("allow_external", default_allow_external))
+        content = _find_skill_body_for_auto_load(
+            name, context, allow_external=allow_external
+        )
+        if not content:
+            continue
+        remaining = max_chars - used
+        if remaining <= 0:
+            any_truncated = True
+            break
+        truncated = False
+        if len(content) > remaining:
+            content = content[:remaining]
+            truncated = True
+            any_truncated = True
+        used += len(content)
+        # Stamp resolved scope so host-side filtering cannot accidentally treat
+        # a tenant-scoped skill as global; preserve explicit global flag only.
+        out.append({
+            "name": name,
+            "content": content,
+            "truncated": truncated,
+            "tenant_id": entry.get("tenant_id") or ctx_tenant,
+            "profile": entry.get("profile") or ctx_profile,
+            "global": bool(entry.get("global", False)),
+        })
+    return {"success": True, "skills": out, "count": len(out), "truncated": any_truncated, "total_chars": used}
