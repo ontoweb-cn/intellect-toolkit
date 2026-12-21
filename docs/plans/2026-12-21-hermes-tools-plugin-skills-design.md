@@ -261,10 +261,11 @@ dashboard API；安装时列设置并支持 `plugins config`；插件自动更�
 
 **设计**：
 
-1. **插件进程隔离（推荐主路径）**：可热更新/第三方/非随包插件默认运行在独立插件子进程（沿用既有 subprocess
-   插件 JSON-RPC 协议），由宿主或 `MinimalPluginHost` 拉起/健康检查/通信；加载、更新、卸载通过**停止旧子进程 +
-   启动新进程**完成，因此可可靠回滚上一 artifact，不依赖 `importlib.reload` 或卸载模块。随包内置的声明式
-   provider 可在进程内加载，但**不承诺热卸载任意 Python 模块**。
+1. **插件进程隔离（推荐主路径）**：可热更新/第三方/非随包插件默认运行在独立插件子进程。**注意：toolkit
+   基线不存在 subprocess 插件协议**，需新增 Python 子进程插件宿主与 JSON-RPC 协议（字段契约参考 Rust 侧
+   `intellect-core/src/plugin/subprocess_protocol.rs` 并做版本化兼容），由宿主或 `MinimalPluginHost` 拉起/健康检查/通信；
+   加载、更新、卸载通过**停止旧子进程 + 启动新进程**完成，因此可可靠回滚上一 artifact，不依赖 `importlib.reload`
+   或卸载模块。随包内置的声明式 provider 可在进程内加载，但**不承诺热卸载任意 Python 模块**。
 2. **分代与原子切换**：每次加载/重载产生递增 `generation`；staging registry 收集工具/provider/hook 元数据与
    manifest 校验，全部通过后原子提交到生效 registry；失败保留上一代并记录错误；正在执行的调用在旧 generation/
    旧进程完成，新调用路由到新一代（引用计数/连接排空），避免半加载状态。
@@ -500,3 +501,4 @@ plain MCP 安装/统一状态/disable/remove、跨 Desktop/TUI/CLI 的 launch di
 |---|---|---|
 | v1.0 | 2026-12-21 | 初稿：基于 Hermes 2026-08-30→2026-12-21 更新总结、技术评审与本仓代码基线形成方案 |
 | v1.1 | 2026-12-21 | 按评审清单修订：头部冻结约束 2 适用范围裁定（仅 intellect-team）并明确 connector/vault 不在范围；§三固化部署拓扑假设与跨 tenant/member/team/project 验收要求；TK-01 `side_effect`/`risk_level` 改为 `unknown` fail-closed 默认消除矛盾；TK-02 明确权威预算归宿主、toolkit 仅进程内软限制并补重启/多进程验收；TK-03 定义规范化树哈希算法；TK-04 热重载改为子进程隔离主路径并限定进程内声明式插件能力；TK-05 补 idle task 生命周期约束；TK-06 `auto_load` 拆分为 toolkit 解析 + 宿主注入，内容锁改为 `.lock.json` 单一真源；TK-07 补 MCP SDK 可选依赖版本策略与策略归属、成本预算口径；跨仓契约补充元数据/auto_load/宿主预算令牌；路线图门禁与风险 R2/R5/R6 更新并新增 R7 |
+| v1.2 | 2026-12-21 | 开发计划评审同步修订：TK-04 明确 toolkit 基线无 subprocess 插件协议，需新增 Python 子进程插件宿主与 JSON-RPC 协议（字段契约参考 Rust 侧版本化兼容），同步更新开发计划的实现范围/PR-05/验收 |
