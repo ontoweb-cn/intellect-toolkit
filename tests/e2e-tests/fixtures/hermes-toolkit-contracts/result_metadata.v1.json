@@ -1,0 +1,9 @@
+{
+  "schema_version": "t10.v1",
+  "result_metadata": {
+    "cost": {"tokens": 0, "usd": 0.0},
+    "budget_token": "non-secret-budget-token",
+    "truncated": false,
+    "side_effect": "none"
+  }
+}

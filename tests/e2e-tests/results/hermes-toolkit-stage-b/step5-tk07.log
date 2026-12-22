@@ -1,0 +1,9 @@
+=== Stage B TK-07 MCP 协议加固 (2026-12-21T22:05:52Z) ===
+--- 基线：Stage A 协议/上下文 ---
+CHECK tk07_initialize_protocol_baseline=PASS
+CHECK tk07_context_baseline=PASS
+--- 目标能力检查 ---
+CHECK tk07_fail_closed_mode_exists=PASS
+CHECK tk07_progress_cancel_support_exists=PASS
+CHECK tk07_client_sdk_version_locked=PASS
+CHECK tk07_client_governance_exists=PASS

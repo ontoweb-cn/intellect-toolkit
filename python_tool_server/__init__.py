@@ -16,117 +16,41 @@ import sys
 logger = logging.getLogger(__name__)
 
 
-def create_mcp_server(toolset_filter: list[str] | None = None, expose_all: bool = False):
-    """Create a FastMCP server with all intellect-agent tools registered."""
-    from tools.registry import discover_builtin_tools
+def create_mcp_server(toolset_filter: list[str] | None = None, expose_all: bool = False,
+                      deny_dangerous_tools: bool = False):
+    """Compatibility wrapper returning the unified hardened stdio server.
 
-    # Ensure all built-in tools are discovered and registered
-    discover_builtin_tools()
+    The legacy FastMCP implementation lacked Stage A metadata/context/meta
+    tools and could bypass host governance; all entries now share one server.
+    """
+    from python_tool_server.server import MCPToolServer
 
-    from tools.registry import registry
-    from mcp.server.fastmcp import FastMCP
+    server = MCPToolServer(
+        toolset_filter=toolset_filter,
+        expose_all=expose_all,
+        deny_dangerous=deny_dangerous_tools,
+    )
 
-    mcp = FastMCP(name="intellect-tools")
+    class _UnifiedServer:
+        def __init__(self, inner):
+            self._server = inner
+            self._tools = inner._tools
 
-    # Grab a snapshot of all registered tool entries
-    for entry in registry._snapshot_entries():
-        # Apply optional toolset filter
-        if toolset_filter and entry.toolset not in toolset_filter:
-            continue
+        async def run_stdio_async(self):
+            import asyncio
+            await asyncio.to_thread(self._server.serve_forever)
 
-        # Skip tools whose availability check fails (unless expose_all)
-        if not expose_all:
-            try:
-                if entry.check_fn and not entry.check_fn():
-                    continue
-            except Exception:
-                continue
-
-        tool_name = entry.name
-        handler_fn = entry.handler
-        is_async = entry.is_async
-        description = entry.schema.get("description", "")
-
-        # Create the per-tool handler with tool_name captured in closure.
-        # FastMCP inspects the function signature to determine parameters,
-        # so we build a generic function and override its schema.
-        async def _make_handler(name=tool_name, fn=handler_fn, async_flag=is_async):
-            async def _handler(args: str = "") -> str:
-                params = {}
-                if args:
-                    try:
-                        params = json.loads(args)
-                    except json.JSONDecodeError:
-                        params = {"args": args}
-
-                try:
-                    if async_flag:
-                        result = await fn(params)
-                    else:
-                        result = fn(params)
-                    if isinstance(result, str):
-                        return result
-                    return json.dumps(result)
-                except Exception as exc:
-                    logger.error("Tool %s error: %s", name, exc)
-                    return json.dumps({"error": str(exc)})
-
-            _handler.__name__ = name
-            _handler.__qualname__ = name
-            return _handler
-
-        # Actually create the closure function
-        async def _handler(args: str = "") -> str:
-            params = {}
-            if args:
-                try:
-                    params = json.loads(args)
-                except json.JSONDecodeError:
-                    params = {"args": args}
-            try:
-                if is_async:
-                    result = await handler_fn(params)
-                else:
-                    result = handler_fn(params)
-                if isinstance(result, str):
-                    return result
-                return json.dumps(result)
-            except Exception as exc:
-                logger.error("Tool %s error: %s", tool_name, exc)
-                return json.dumps({"error": str(exc)})
-
-        _handler.__name__ = tool_name
-        _handler.__qualname__ = tool_name
-
-        # Register with FastMCP using add_tool() so we can set the name
-        mcp.add_tool(fn=_handler, name=tool_name, description=description)
-
-    return mcp
-
+    return _UnifiedServer(server)
 
 def main():
-    parser = argparse.ArgumentParser(description="Intellect Tool MCP Server (FastMCP)")
-    parser.add_argument(
-        "--toolset", "-t",
-        help="Comma-separated list of toolsets to expose (default: all)",
-    )
-    parser.add_argument(
-        "--expose-all",
-        action="store_true",
-        help="Expose all tools regardless of check_fn (for Rust agent)",
-    )
-    args = parser.parse_args()
+    # Stage A / team gateway integration: `python -m python_tool_server`
+    # uses the hardened newline-delimited stdio server (metadata `_meta`,
+    # ToolCallContext, host meta tools, --deny-dangerous-tools) instead of the
+    # legacy FastMCP wrapper. `create_mcp_server` remains importable for
+    # backwards compatibility.
+    from python_tool_server.server import main as _stdio_main
 
-    toolset_filter = args.toolset.split(",") if args.toolset else None
-
-    mcp = create_mcp_server(toolset_filter, expose_all=args.expose_all)
-
-    import asyncio
-
-    async def _run():
-        await mcp.run_stdio_async()
-
-    asyncio.run(_run())
+    _stdio_main()
 
 
 if __name__ == "__main__":

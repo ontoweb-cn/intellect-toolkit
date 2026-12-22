@@ -25,10 +25,12 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from intellect_toolkit.intellect_constants import get_bundled_skills_dir, get_intellect_home, get_optional_skills_dir
+from intellect_toolkit.intellect_constants import get_bundled_skills_dir, get_intellect_home, get_intellect_home_override, get_optional_skills_dir
 from intellect_toolkit.agent.skill_utils import is_excluded_skill_path
 from typing import Dict, List, Tuple
 from intellect_toolkit.utils import atomic_replace
@@ -36,9 +38,32 @@ from intellect_toolkit.utils import atomic_replace
 logger = logging.getLogger(__name__)
 
 
-INTELLECT_HOME = get_intellect_home()
-SKILLS_DIR = INTELLECT_HOME / "skills"
-MANIFEST_FILE = SKILLS_DIR / ".bundled_manifest"
+_INITIAL_INTELLECT_HOME = get_intellect_home()
+_INITIAL_SKILLS_DIR = _INITIAL_INTELLECT_HOME / "skills"
+
+
+def _skills_dir() -> Path:
+    """Resolve the active skills directory dynamically (profile/context aware)."""
+    override = get_intellect_home_override()
+    if override:
+        return Path(override) / "skills"
+    return get_intellect_home() / "skills"
+
+
+def _manifest_file() -> Path:
+    return _skills_dir() / ".bundled_manifest"
+
+
+def __getattr__(name: str):
+    mapping = {
+        "INTELLECT_HOME": get_intellect_home,
+        "SKILLS_DIR": _skills_dir,
+        "MANIFEST_FILE": _manifest_file,
+    }
+    getter = mapping.get(name)
+    if getter is not None:
+        return getter()
+    raise AttributeError(name)
 
 
 def _get_bundled_dir() -> Path:
@@ -56,6 +81,33 @@ def _get_optional_dir() -> Path:
     return get_optional_skills_dir(Path(__file__).parent.parent / "optional-skills")
 
 
+def _read_manifest_strict(path: Path) -> Tuple[Dict[str, str], str]:
+    """Parse manifest for read-only verification; returns (entries, status)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}, "manifest_unreadable"
+    entries: Dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if ":" in line:
+            name, _, hash_val = line.partition(":")
+            name = name.strip()
+            hash_val = hash_val.strip().lower()
+            if not name or not re.fullmatch(r"[0-9a-f]{64}", hash_val):
+                return {}, "manifest_invalid"
+            if name in entries:
+                return {}, "manifest_invalid"
+            entries[name] = hash_val
+        else:
+            if line in entries:
+                return {}, "manifest_invalid"
+            entries[line] = ""
+    return entries, "ok"
+
+
 def _read_manifest() -> Dict[str, str]:
     """
     Read the manifest as a dict of {skill_name: origin_hash}.
@@ -63,11 +115,11 @@ def _read_manifest() -> Dict[str, str]:
     Handles both v1 (plain names) and v2 (name:hash) formats.
     v1 entries get an empty hash string which triggers migration on next sync.
     """
-    if not MANIFEST_FILE.exists():
+    if not _manifest_file().exists():
         return {}
     try:
         result = {}
-        for line in MANIFEST_FILE.read_text(encoding="utf-8").splitlines():
+        for line in _manifest_file().read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -84,36 +136,34 @@ def _read_manifest() -> Dict[str, str]:
 
 
 def _write_manifest(entries: Dict[str, str]):
-    """Write the manifest file atomically in v2 format (name:hash).
+    """Write the manifest file atomically in v2 format under the profile lock."""
+    from tools.skills_hub import profile_lock
+    with profile_lock():
+        _write_manifest_locked(entries)
 
-    Uses a temp file + os.replace() to avoid corruption if the process
-    crashes or is interrupted mid-write.
-    """
+
+def _write_manifest_locked(entries: Dict[str, str]):
     import tempfile
 
-    MANIFEST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _manifest_file().parent.mkdir(parents=True, exist_ok=True)
     data = "\n".join(f"{name}:{hash_val}" for name, hash_val in sorted(entries.items())) + "\n"
-
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(_manifest_file().parent),
+        prefix=".bundled_manifest_",
+        suffix=".tmp",
+    )
     try:
-        fd, tmp_path = tempfile.mkstemp(
-            dir=str(MANIFEST_FILE.parent),
-            prefix=".bundled_manifest_",
-            suffix=".tmp",
-        )
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        atomic_replace(tmp_path, _manifest_file())
+    except BaseException:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            atomic_replace(tmp_path, MANIFEST_FILE)
-        except BaseException:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
-    except Exception as e:
-        logger.debug("Failed to write skills manifest %s: %s", MANIFEST_FILE, e, exc_info=True)
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _read_skill_name(skill_md: Path, fallback: str) -> str:
@@ -158,11 +208,11 @@ def _discover_bundled_skills(bundled_dir: Path) -> List[Tuple[str, Path]]:
 
 def _compute_relative_dest(skill_dir: Path, bundled_dir: Path) -> Path:
     """
-    Compute the destination path in SKILLS_DIR preserving the category structure.
+    Compute the destination path in _skills_dir() preserving the category structure.
     e.g., bundled/skills/mlops/axolotl -> ~/.intellect/skills/mlops/axolotl
     """
     rel = skill_dir.relative_to(bundled_dir)
-    return SKILLS_DIR / rel
+    return _skills_dir() / rel
 
 
 def _dir_hash(directory: Path) -> str:
@@ -240,7 +290,7 @@ def _optional_skill_index() -> Dict[str, Tuple[str, str, Path]]:
 
 def _move_to_restore_backup(path: Path, backup_root: Path) -> str:
     """Move an existing skill directory into a restore backup, preserving rel path."""
-    rel = path.relative_to(SKILLS_DIR)
+    rel = path.relative_to(_skills_dir())
     target = backup_root / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
@@ -253,6 +303,12 @@ def _move_to_restore_backup(path: Path, backup_root: Path) -> str:
 
 
 def restore_official_optional_skill(name: str, *, restore: bool = False) -> dict:
+    from tools.skills_hub import profile_lock
+    with profile_lock():
+        return _restore_official_optional_skill_locked(name, restore=restore)
+
+
+def _restore_official_optional_skill_locked(name: str, *, restore: bool = False) -> dict:
     """Restore one or all official optional skills from repo source.
 
     ``restore=False`` only performs exact-match provenance backfill. ``restore=True``
@@ -273,10 +329,10 @@ def restore_official_optional_skill(name: str, *, restore: bool = False) -> dict
     restored: List[str] = []
     backed_up: List[str] = []
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    backup_root = SKILLS_DIR / ".restore-backups" / f"official-optional-{timestamp}"
+    backup_root = _skills_dir() / ".restore-backups" / f"official-optional-{timestamp}"
 
     for folder_name, install_path, src in targets:
-        dest = SKILLS_DIR / Path(*install_path.split("/"))
+        dest = _skills_dir() / Path(*install_path.split("/"))
         src_hash = _dir_hash(src)
         canonical_ok = dest.exists() and _dir_hash(dest) == src_hash
 
@@ -284,13 +340,13 @@ def restore_official_optional_skill(name: str, *, restore: bool = False) -> dict
         # or folder slug, even if curator moved it into another category.
         src_frontmatter = _read_skill_name(src / "SKILL.md", folder_name)
         matches: List[Path] = []
-        if SKILLS_DIR.exists():
-            for skill_md in sorted(SKILLS_DIR.rglob("SKILL.md")):
+        if _skills_dir().exists():
+            for skill_md in sorted(_skills_dir().rglob("SKILL.md")):
                 if is_excluded_skill_path(skill_md):
                     continue
                 candidate = skill_md.parent
                 try:
-                    candidate.relative_to(SKILLS_DIR)
+                    candidate.relative_to(_skills_dir())
                 except ValueError:
                     continue
                 candidate_name = _read_skill_name(skill_md, candidate.name)
@@ -323,100 +379,109 @@ def restore_official_optional_skill(name: str, *, restore: bool = False) -> dict
     }
 
 
-def _backfill_optional_provenance(quiet: bool = False) -> List[str]:
-    """Mark already-present official optional skills as hub-installed.
+def _full_dir_sha256(directory: Path) -> str:
+    h = hashlib.sha256()
+    try:
+        for fpath in sorted(directory.rglob("*")):
+            if fpath.is_file():
+                rel = fpath.relative_to(directory).as_posix()
+                h.update(rel.encode("utf-8"))
+                h.update(b"\x00")
+                h.update(fpath.read_bytes())
+    except (OSError, IOError):
+        pass
+    return h.hexdigest()
 
-    This covers the migration case where a skill used to be bundled (or was
-    manually copied into the active skills tree) and later lives under
-    optional-skills/. If the active copy is byte-identical to the official
-    optional source, record official hub provenance without copying or
-    reinstalling anything. Modified/local skills are left alone.
-    """
+
+def _backfill_optional_provenance(quiet: bool = False) -> List[str]:
+    """Mark byte-identical official optional skills in the active profile lock (v2)."""
     optional_dir = _get_optional_dir()
     if not optional_dir.exists():
         return []
 
-    lock_path = SKILLS_DIR / ".hub" / "lock.json"
-    try:
-        data = json.loads(lock_path.read_text()) if lock_path.exists() else {"version": 1, "installed": {}}
-    except (json.JSONDecodeError, OSError):
-        data = {"version": 1, "installed": {}}
-    installed = data.setdefault("installed", {})
-    existing_paths = {
-        entry.get("install_path")
-        for entry in installed.values()
-        if isinstance(entry, dict)
-    }
-
-    backfilled: List[str] = []
-    changed = False
-    for skill_md in sorted(optional_dir.rglob("SKILL.md")):
-        if is_excluded_skill_path(skill_md):
-            continue
-        src = skill_md.parent
+    from tools.skills_hub import HubLockFile, LockFileError, profile_lock
+    lock = HubLockFile()
+    with profile_lock():
         try:
-            install_path = _safe_rel_install_path(src, optional_dir)
-        except ValueError as e:
-            logger.debug("Skipping optional skill with unsafe path %s: %s", src, e)
-            continue
-        dest = SKILLS_DIR / Path(*install_path.split("/"))
-        if not dest.exists() or not dest.is_dir():
-            continue
-        if _dir_hash(dest) != _dir_hash(src):
-            continue
-
-        lock_name = src.name
-        if lock_name in installed or install_path in existing_paths:
-            continue
-
-        timestamp = datetime.now(timezone.utc).isoformat()
-        installed[lock_name] = {
-            "source": "official",
-            "identifier": f"official/{install_path}",
-            "trust_level": "builtin",
-            "scan_verdict": "backfilled",
-            "content_hash": _content_hash(dest),
-            "install_path": install_path,
-            "files": _skill_file_list(dest),
-            "metadata": {"backfilled_from": "optional-skills"},
-            "installed_at": timestamp,
-            "updated_at": timestamp,
+            data = lock.load()
+        except LockFileError as exc:
+            logger.warning("Skipping optional provenance backfill: %s", exc)
+            return []
+        installed = data.setdefault("installed", {})
+        existing_paths = {
+            entry.get("install_path")
+            for entry in installed.values()
+            if isinstance(entry, dict)
         }
-        existing_paths.add(install_path)
-        backfilled.append(lock_name)
-        changed = True
-        if not quiet:
-            print(f"  = {lock_name} (official optional provenance backfilled)")
-
-    if changed:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic write so a crash mid-write can't silently wipe all provenance
-        # via the JSONDecodeError fallback above (which resets `installed` to
-        # an empty dict).
-        import tempfile
-
-        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        fd, tmp_path = tempfile.mkstemp(
-            dir=str(lock_path.parent),
-            prefix=".lock_",
-            suffix=".tmp",
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
-            atomic_replace(tmp_path, lock_path)
-        except BaseException:
+        backfilled: List[str] = []
+        changed = False
+        for skill_md in sorted(optional_dir.rglob("SKILL.md")):
+            if is_excluded_skill_path(skill_md):
+                continue
+            src = skill_md.parent
             try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
-    return backfilled
+                install_path = _safe_rel_install_path(src, optional_dir)
+            except ValueError as e:
+                logger.debug("Skipping optional skill with unsafe path %s: %s", src, e)
+                continue
+            dest = _skills_dir() / Path(*install_path.split("/"))
+            if not dest.exists() or not dest.is_dir():
+                continue
+            if _dir_hash(dest) != _dir_hash(src):
+                continue
+            lock_name = src.name
+            if lock_name in installed or install_path in existing_paths:
+                continue
+            try:
+                prov_path = dest / ".provenance.json"
+                if not prov_path.exists():
+                    from tools.skills_hub import _atomic_write_text
+                    _atomic_write_text(prov_path, json.dumps({
+                        "schema_version": 1,
+                        "source": "official",
+                        "tier": "official",
+                        "identifier": f"official/{install_path}",
+                        "recorded_at": int(datetime.now(timezone.utc).timestamp()),
+                    }, ensure_ascii=False))
+            except OSError as exc:
+                logger.warning("Skipping optional provenance backfill for %s: sidecar failed: %s", lock_name, exc)
+                continue
+            timestamp = datetime.now(timezone.utc).isoformat()
+            installed[lock_name] = {
+                "source": "official",
+                "url": "",
+                "tier": "official",
+                "identifier": f"official/{install_path}",
+                "trust_level": "builtin",
+                "scan_verdict": "backfilled",
+                "sha256": _full_dir_sha256(dest),
+                "content_hash": _content_hash(dest),
+                "install_path": install_path,
+                "files": _skill_file_list(dest),
+                "metadata": {"backfilled_from": "optional-skills"},
+                "installed_at": timestamp,
+                "updated_at": timestamp,
+                "verified_at": timestamp,
+            }
+            existing_paths.add(install_path)
+            backfilled.append(lock_name)
+            changed = True
+            if not quiet:
+                print(f"  = {lock_name} (official optional provenance backfilled)")
+        if changed:
+            data["version"] = 2
+            lock.save(data)
+        return backfilled
 
 
 def sync_skills(quiet: bool = False) -> dict:
+    """Sync bundled skills under a per-profile lock."""
+    from tools.skills_hub import profile_lock
+    with profile_lock():
+        return _sync_skills_locked(quiet=quiet)
+
+
+def _sync_skills_locked(quiet: bool = False) -> dict:
     """
     Sync bundled skills into ~/.intellect/skills/ using the manifest.
 
@@ -432,7 +497,7 @@ def sync_skills(quiet: bool = False) -> dict:
             "optional_provenance_backfilled": [],
         }
 
-    SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+    _skills_dir().mkdir(parents=True, exist_ok=True)
     manifest = _read_manifest()
     bundled_skills = _discover_bundled_skills(bundled_dir)
     bundled_names = {name for name, _ in bundled_skills}
@@ -544,7 +609,7 @@ def sync_skills(quiet: bool = False) -> dict:
     # Also copy DESCRIPTION.md files for categories (if not already present)
     for desc_md in bundled_dir.rglob("DESCRIPTION.md"):
         rel = desc_md.relative_to(bundled_dir)
-        dest_desc = SKILLS_DIR / rel
+        dest_desc = _skills_dir() / rel
         if not dest_desc.exists():
             try:
                 dest_desc.parent.mkdir(parents=True, exist_ok=True)
@@ -590,7 +655,176 @@ def _rmtree_writable(path: Path) -> None:
     shutil.rmtree(path, onerror=_on_error)
 
 
+VERIFY_MAX_RETRIES = 2
+VERIFY_RETRY_DELAY = 0.05
+
+
+def _path_fingerprint(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0))
+    except OSError:
+        return None
+
+
+def _verify_synced_skills_once(skill_names: List[str] | None = None, *, include_hub: bool = True) -> dict:
+    skills_dir = _skills_dir()
+    manifest_path = _manifest_file()
+    bundled_dir = _get_bundled_dir()
+    name_filter = set(skill_names) if skill_names is not None else None
+    items: List[dict] = []
+    errors: List[str] = []
+
+    manifest: Dict[str, str] = {}
+    manifest_status = "ok"
+    if manifest_path.exists():
+        manifest, manifest_status = _read_manifest_strict(manifest_path)
+        if manifest_status != "ok":
+            errors.append(manifest_status)
+
+    bundled = _discover_bundled_skills(bundled_dir) if bundled_dir.exists() else []
+    for skill_name, skill_src in bundled:
+        if name_filter is not None and skill_name not in name_filter:
+            continue
+        rel = skill_src.relative_to(bundled_dir)
+        dest = skills_dir / rel
+        bundled_hash = _dir_hash(skill_src)
+        item = {
+            "name": skill_name,
+            "kind": "bundled",
+            "status": "ok",
+            "bundled_hash": bundled_hash,
+            "manifest_hash": manifest.get(skill_name, ""),
+            "actual_hash": "",
+            "install_path": rel.as_posix(),
+            "errors": [],
+        }
+        if not dest.exists():
+            item["status"] = "missing"
+            item["errors"].append("missing")
+        else:
+            actual_hash = _dir_hash(dest)
+            item["actual_hash"] = actual_hash
+            if skill_name not in manifest:
+                item["status"] = "manifest_mismatch"
+                item["errors"].append("manifest_mismatch")
+            elif not manifest.get(skill_name):
+                item["status"] = "manifest_mismatch"
+                item["errors"].append("manifest_mismatch")
+            elif actual_hash != manifest.get(skill_name):
+                item["status"] = "hash_mismatch"
+                item["errors"].append("hash_mismatch")
+            elif bundled_hash != manifest.get(skill_name):
+                item["status"] = "update_available"
+                item["errors"].append("update_available")
+        if item["status"] != "ok":
+            errors.append(f"{skill_name}:{item['status']}")
+        items.append(item)
+
+    if include_hub:
+        from tools.skills_hub import verify_hub_skills
+        hub = verify_hub_skills(skill_names=skill_names)
+        if hub.get("status") == "lock_invalid":
+            items.append({
+                "name": "*",
+                "kind": "hub",
+                "status": "lock_invalid",
+                "errors": ["lock_invalid"],
+            })
+            errors.append("hub:lock_invalid")
+        elif hub.get("status") == "concurrent_modification":
+            items.append({
+                "name": "*",
+                "kind": "hub",
+                "status": "concurrent_modification",
+                "errors": ["concurrent_modification"],
+            })
+            errors.append("hub:concurrent_modification")
+        else:
+            for entry in hub.get("items", []):
+                if name_filter is not None and entry.get("name") not in name_filter:
+                    continue
+                item = {
+                    **entry,
+                    "kind": "hub",
+                    "bundled_hash": "",
+                    "manifest_hash": "",
+                    "actual_hash": entry.get("actual_hash", ""),
+                }
+                items.append(item)
+                if item.get("status") != "ok":
+                    errors.append(f"{item.get('name')}:{item.get('status')}")
+
+    ok = all(item.get("status") == "ok" for item in items) and not errors
+    return {
+        "ok": ok,
+        "status": "ok" if ok else "drift",
+        "read_only": True,
+        "network": False,
+        "manifest_status": manifest_status,
+        "items": items,
+        "errors": errors,
+        "summary": {
+            "total": len(items),
+            "ok": sum(1 for item in items if item.get("status") == "ok"),
+            "failed": sum(1 for item in items if item.get("status") != "ok"),
+        },
+    }
+
+
+def verify_synced_skills(
+    skill_names: List[str] | None = None,
+    *,
+    include_hub: bool = True,
+    max_retries: int = VERIFY_MAX_RETRIES,
+    retry_delay: float = VERIFY_RETRY_DELAY,
+) -> dict:
+    """Read-only verification with transient-drift retry (no writes/network)."""
+    manifest_path = _manifest_file()
+    max_retries = max(0, int(max_retries))
+    attempts = 0
+    last_result = None
+    last_changed = False
+    for attempt in range(max_retries + 1):
+        attempts = attempt + 1
+        fp_before = _path_fingerprint(manifest_path)
+        result = _verify_synced_skills_once(skill_names, include_hub=include_hub)
+        fp_after = _path_fingerprint(manifest_path)
+        changed = fp_before != fp_after
+        last_result = result
+        last_changed = changed
+        if result.get("ok") and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if result.get("manifest_status") in {"manifest_invalid", "manifest_unreadable"} and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if attempt < max_retries:
+            time.sleep(max(0.0, retry_delay))
+    result = dict(last_result or {})
+    result["attempts"] = attempts
+    if last_changed:
+        result["ok"] = False
+        result["status"] = "concurrent_modification"
+        result["concurrent_modification"] = True
+        errors = list(result.get("errors") or [])
+        if "concurrent_modification" not in errors:
+            errors.append("concurrent_modification")
+        result["errors"] = errors
+    else:
+        result["concurrent_modification"] = False
+    return result
+
+
 def reset_bundled_skill(name: str, restore: bool = False) -> dict:
+    from tools.skills_hub import profile_lock
+    with profile_lock():
+        return _reset_bundled_skill_locked(name, restore=restore)
+
+
+def _reset_bundled_skill_locked(name: str, restore: bool = False) -> dict:
     """
     Reset a bundled skill's manifest tracking so future syncs work normally.
 
@@ -601,7 +835,7 @@ def reset_bundled_skill(name: str, restore: bool = False) -> dict:
 
     Args:
         name: The skill name (matches the manifest key / skill frontmatter name).
-        restore: If True, also delete the user's copy in SKILLS_DIR and let
+        restore: If True, also delete the user's copy in _skills_dir() and let
                  the next sync re-copy the current bundled version. If False
                  (default), only clear the manifest entry — the user's
                  current copy is preserved but future updates work again.

@@ -1,0 +1,18 @@
+=== Stage B TK-02 结果治理/预算 (2026-12-21T15:22:12Z) ===
+--- 基线：既有结果/预算基础 ---
+21:# T-C5: MCP tools (`mcp_<server>_<tool>`) get a tight per-result gate so a
+23:# tool_overrides > mcp_ prefix (this) > registry > default (deep-dive §8).
+28:class BudgetConfig:
+45:        Priority (T-C5): pinned -> tool_overrides -> mcp_ prefix (50K) ->
+46:        registry per-tool -> default. The mcp_ layer sits between explicit
+54:        if (tool_name or "").startswith("mcp_"):
+61:DEFAULT_BUDGET = BudgetConfig()
+CHECK tk02_budget_config_baseline=PASS
+CHECK tk02_result_storage_baseline=PASS
+--- 目标能力检查 ---
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk02_session_chat_cost_budget_exists=FAIL
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk02_cost_attribution_metadata_exists=FAIL
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk02_budget_enforced_in_mcp_path=FAIL

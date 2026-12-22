@@ -1,0 +1,10 @@
+=== Stage C TC-TK-TK08-01 lock/hash/source/verify (2026-12-21T22:19:14Z) ===
+INTELLECT_HOME=/var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T//e2e-hermes-toolkit-stage-c-20261222-c01-wyw0OR
+--- 基线：v1 lock 可读 ---
+CHECK c01_v1_lock_baseline=PASS
+--- 目标能力检查 ---
+CHECK c01_lock_v2_schema=PASS
+CHECK c01_source_hash_tier_validation=PASS
+CHECK c01_readonly_verify_api=PASS
+CHECK c01_tamper_detection=PASS
+CHECK c01_verify_no_raw_network=PASS

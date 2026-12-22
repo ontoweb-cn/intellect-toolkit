@@ -1,0 +1,10 @@
+=== Stage C TC-TK-TK08-04 scanner fail-closed/audit/list (2026-12-21T18:10:16Z) ===
+INTELLECT_HOME=/var/folders/53/m7kp4w0d2n39bx4chrnlfscw0000gn/T//e2e-hermes-toolkit-stage-c-20261222-c04-EYjgGU
+--- 基线：Stage A 扫描器/内容锁 ---
+CHECK c04_scanner_baseline=PASS
+--- 目标能力检查 ---
+CHECK c04_scanner_crash_fail_closed=FAIL
+CHECK c04_structured_audit_jsonl=FAIL
+CHECK c04_audit_redaction_exists=FAIL
+CHECK c04_list_provenance_status=FAIL
+CHECK c04_audit_failure_behavior=FAIL

@@ -1,0 +1,9 @@
+=== Stage A TK-06 技能治理 (2026-12-21T22:05:57Z) ===
+--- 基线 ---
+CHECK tk06_existing_skills_guard_present=PASS
+--- 目标能力检查 ---
+CHECK tk06_resolve_auto_load_skills_exists=PASS
+CHECK tk06_lock_file_exists=PASS
+CHECK tk06_create_dir_route_exists=PASS
+CHECK tk06_frontmatter_validation_present=PASS
+CHECK tk06_external_tier_policy_exists=PASS

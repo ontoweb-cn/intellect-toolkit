@@ -55,6 +55,9 @@ INSTALL_POLICY = {
     # skills.guard_agent_created is enabled (off by default) — see
     # tools/skill_manager_tool.py::_guard_agent_created_enabled.
     "agent-created": ("allow", "allow", "ask"),
+    # External tier requires explicit host enablement; when enabled only safe
+    # content is allowed (caution/dangerous remain blocked).
+    "external": ("allow", "block", "block"),
 }
 
 VERDICT_INDEX = {"safe": 0, "caution": 1, "dangerous": 2}
@@ -603,24 +606,37 @@ def scan_file(file_path: Path, rel_path: str = "") -> List[Finding]:
     return findings
 
 
-def scan_skill(skill_path: Path, source: str = "community") -> ScanResult:
+def scan_skill(skill_path: Path, source: str = "community",
+               explicit_external: bool = False) -> ScanResult:
     """
     Scan all files in a skill directory for security threats.
 
-    Performs:
-    1. Structural checks (file count, total size, binary files, symlinks)
-    2. Regex pattern matching on all text files
-    3. Invisible unicode character detection
-
-    Args:
-        skill_path: Path to the skill directory (must contain SKILL.md)
-        source: Source identifier for trust level resolution (e.g. "openai/skills")
-
-    Returns:
-        ScanResult with verdict, findings, and trust metadata
+    External-tier sources are blocked unless `explicit_external=True` is
+    provided by the host/config; self-reported frontmatter trust is ignored.
     """
     skill_name = skill_path.name
     trust_level = _resolve_trust_level(source)
+
+    tier_decision = external_tier_decision(source, explicit_external=explicit_external)
+    if tier_decision["decision"] == "block":
+        finding = Finding(
+            pattern_id="external_tier_not_enabled",
+            severity="critical",
+            category="provenance",
+            file="plugin.yaml" if skill_path.is_file() else "SKILL.md",
+            line=0,
+            match=source,
+            description="external-tier skill requires explicit enablement",
+        )
+        return ScanResult(
+            skill_name=skill_name,
+            source=source,
+            trust_level="external",
+            verdict="dangerous",
+            findings=[finding],
+            scanned_at=datetime.now(timezone.utc).isoformat(),
+            summary=f"{skill_name}: blocked — external tier not explicitly enabled",
+        )
 
     all_findings: List[Finding] = []
 
@@ -650,17 +666,16 @@ def scan_skill(skill_path: Path, source: str = "community") -> ScanResult:
     )
 
 
-def should_allow_install(result: ScanResult, force: bool = False) -> Tuple[bool, str]:
+def should_allow_install(result: ScanResult, force: bool = False,
+                         explicit_external: bool = False) -> Tuple[bool, str]:
     """
     Determine whether a skill should be installed based on scan result and trust.
 
-    Args:
-        result: Scan result from scan_skill()
-        force: If True, override blocked policy decisions for this scan result
-
-    Returns:
-        (allowed, reason) tuple
+    External-tier results additionally require `explicit_external=True`
+    (host-controlled opt-in), regardless of the verdict.
     """
+    if result.trust_level == "external" and not explicit_external:
+        return False, "Blocked (external tier requires explicit enablement)"
     policy = INSTALL_POLICY.get(result.trust_level, INSTALL_POLICY["community"])
     vi = VERDICT_INDEX.get(result.verdict, 2)
     decision = policy[vi]
@@ -908,6 +923,9 @@ def _unicode_char_name(char: str) -> str:
 
 def _resolve_trust_level(source: str) -> str:
     """Map a source identifier to a trust level."""
+    normalized_lower = (source or "").strip().lower()
+    if normalized_lower.startswith(("external:", "external/")) or normalized_lower == "external":
+        return "external"
     prefix_aliases = (
         "skills-sh/",
         "skills.sh/",
@@ -958,3 +976,42 @@ def _build_summary(name: str, source: str, trust: str, verdict: str, findings: L
 
     categories = {f.category for f in findings}
     return f"{name}: {verdict} — {len(findings)} finding(s) in {', '.join(sorted(categories))}"
+
+
+# =============================================================================
+# Stage A TK-06: source tier policy (external must be explicit; trust not self-reported)
+# =============================================================================
+
+EXTERNAL_TIER_POLICY = {
+    "official": {"auto_update": True, "requires_confirmation": False},
+    "verified": {"auto_update": True, "requires_confirmation": False},
+    "community": {"auto_update": False, "requires_confirmation": True},
+    "external": {"auto_update": False, "requires_confirmation": True, "requires_explicit_enable": True},
+}
+
+
+def resolve_source_tier(source: str, declared_trust: str | None = None) -> str:
+    """Resolve provenance tier; declared/self-reported trust is ignored."""
+    src = (source or "").strip().lower()
+    if src.startswith("external:") or src.startswith("external/") or src == "external":
+        return "external"
+    if src in {"official", "builtin", "bundled"} or src.startswith("official/"):
+        return "official"
+    if src in {"verified"} or src.startswith("verified/"):
+        return "verified"
+    return "community"
+
+
+def external_tier_decision(source: str, explicit_external: bool = False,
+                           declared_trust: str | None = None) -> dict:
+    """Return allow/confirm/block decision for a source tier.
+
+    ``declared_trust`` (e.g. a skill frontmatter claiming trusted) is ignored.
+    """
+    tier = resolve_source_tier(source, declared_trust)
+    policy = EXTERNAL_TIER_POLICY[tier]
+    if tier == "external" and not explicit_external:
+        return {"tier": tier, "decision": "block", "reason": "external_requires_explicit_enable"}
+    if policy.get("requires_confirmation"):
+        return {"tier": tier, "decision": "confirm", "reason": "confirmation_required"}
+    return {"tier": tier, "decision": "allow", "reason": "trusted_tier"}

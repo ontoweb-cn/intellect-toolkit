@@ -1,0 +1,11 @@
+=== Stage B TK-05 PluginContext/能力守卫 (2026-12-21T15:22:19Z) ===
+--- 基线 ---
+CHECK tk05_plugin_context_baseline=PASS
+CHECK tk05_host_capability_baseline=PASS
+--- 目标能力检查 ---
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk05_plugin_context_extended_exists=FAIL
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+tests/e2e-tests/fixtures/hermes-toolkit-stage-b/run_stage_b_checks.sh: fork: Resource temporarily unavailable
+CHECK tk05_subprocess_capability_guard_exists=FAIL

@@ -677,7 +677,7 @@ def resolve_toolset(name: str, visited: Set[str] = None) -> List[str]:
         if name.startswith("intellect-"):
             platform_name = name[len("intellect-"):]
             try:
-                from gateway.platform_registry import platform_registry
+                from intellect_platform.platform_registry import platform_registry
                 if platform_registry.is_registered(platform_name):
                     plugin_tools = set(_INTELLECT_CORE_TOOLS)
                     try:

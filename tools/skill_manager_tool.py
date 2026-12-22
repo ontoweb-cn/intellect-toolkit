@@ -39,7 +39,11 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from intellect_toolkit.intellect_constants import get_intellect_home, display_intellect_home
+from intellect_toolkit.intellect_constants import (
+    get_intellect_home,
+    get_intellect_home_override,
+    display_intellect_home,
+)
 from typing import Dict, Any, List, Optional, Tuple
 
 from intellect_toolkit.utils import atomic_replace, is_truthy_value
@@ -106,8 +110,29 @@ import yaml
 
 
 # All skills live in ~/.intellect/skills/ (single source of truth)
-INTELLECT_HOME = get_intellect_home()
-SKILLS_DIR = INTELLECT_HOME / "skills"
+_INITIAL_INTELLECT_HOME = get_intellect_home()
+_INITIAL_SKILLS_DIR = _INITIAL_INTELLECT_HOME / "skills"
+# Kept for backward-compatible imports/monkeypatching. Internal code must call
+# ``_skills_dir()`` so concurrent profile runs resolve per-context instead of
+# racing on these module globals.
+INTELLECT_HOME = _INITIAL_INTELLECT_HOME
+SKILLS_DIR = _INITIAL_SKILLS_DIR
+
+
+def _skills_dir() -> Path:
+    """Resolve the active skills directory dynamically.
+
+    Priority:
+      1. Context-local INTELLECT_HOME override (concurrent profile runs).
+      2. Module-level ``SKILLS_DIR`` when explicitly patched by callers/tests.
+      3. Live ``get_intellect_home()`` (env/default profile).
+    """
+    override = get_intellect_home_override()
+    if override:
+        return Path(override) / "skills"
+    if SKILLS_DIR != _INITIAL_SKILLS_DIR:
+        return Path(SKILLS_DIR)
+    return get_intellect_home() / "skills"
 
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
@@ -132,7 +157,7 @@ def _containing_skills_root(skill_path: Path) -> Path:
             return root
         except (ValueError, OSError):
             continue
-    return SKILLS_DIR
+    return _skills_dir()
 
 
 def _pinned_guard(name: str) -> Optional[str]:
@@ -271,9 +296,10 @@ def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[st
 
 def _resolve_skill_dir(name: str, category: str = None) -> Path:
     """Build the directory path for a new skill, optionally under a category."""
+    skills_dir = _skills_dir()
     if category:
-        return SKILLS_DIR / category / name
-    return SKILLS_DIR / name
+        return skills_dir / category / name
+    return skills_dir / name
 
 
 def _find_skill(name: str) -> Optional[Dict[str, Any]]:
@@ -319,7 +345,8 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
 
     # Collect (profile_name, skills_dir) for every profile EXCEPT the
     # one whose SKILLS_DIR we already searched in _find_skill().
-    active_dir = SKILLS_DIR.resolve() if SKILLS_DIR.exists() else SKILLS_DIR
+    active_skills_dir = _skills_dir()
+    active_dir = active_skills_dir.resolve() if active_skills_dir.exists() else active_skills_dir
     candidates: List[Tuple[str, Path]] = []
 
     # Default profile (~/.intellect/skills) — only consider when active is non-default.
@@ -503,6 +530,7 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
         }
 
     # Create the skill directory
+    skills_dir = _skills_dir()
     skill_dir = _resolve_skill_dir(name, category)
     skill_dir.mkdir(parents=True, exist_ok=True)
 
@@ -519,7 +547,7 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     result = {
         "success": True,
         "message": f"Skill '{name}' created.",
-        "path": str(skill_dir.relative_to(SKILLS_DIR)),
+        "path": str(skill_dir.relative_to(skills_dir)),
         "skill_md": str(skill_md),
     }
     if category:
@@ -816,7 +844,7 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
 
 def skill_manage(
     action: str,
-    name: str,
+    name: str = "",
     content: str = None,
     category: str = None,
     file_path: str = None,
@@ -825,20 +853,73 @@ def skill_manage(
     new_string: str = None,
     replace_all: bool = False,
     absorbed_into: str = None,
+    actor: str = None,
 ) -> str:
     """
     Manage user-created skills. Dispatches to the appropriate action handler.
 
     Returns JSON string with results.
     """
-    if action == "create":
+    if action in {"hub_verify", "verify_hub"}:
+        from tools.skills_hub import verify_hub_skills
+        out = verify_hub_skills(None if not name else [name])
+        return json.dumps({"success": bool(out.get("ok")), **out}, ensure_ascii=False)
+    if action in {"hub_status", "hub_list"}:
+        from tools.skills_hub import hub_status_report
+        out = hub_status_report()
+        return json.dumps({"success": bool(out.get("ok")), **out}, ensure_ascii=False)
+
+    lock_guard_actions = {"edit", "patch", "delete", "write_file", "remove_file"}
+    resolved_actor = resolve_skill_actor(actor)
+    if action in lock_guard_actions:
+        existing_for_lock = _find_skill(name)
+        if existing_for_lock and is_skill_locked(existing_for_lock["path"]):
+            tamper_err = verify_skill_lock(existing_for_lock["path"])
+            if tamper_err:
+                return tool_error(tamper_err, success=False)
+            return tool_error(
+                f"Skill '{name}' is locked (.lock.json). Unlock it first with action='unlock'.",
+                success=False,
+            )
+
+    index_desc_limit = None
+    try:
+        _env_limit = os.environ.get("INTELLECT_SKILL_INDEX_DESC_LIMIT")
+        if _env_limit and _env_limit.isdigit():
+            index_desc_limit = int(_env_limit)
+    except Exception:
+        index_desc_limit = None
+
+    if action == "create_dir":
+        result = _create_skill_dir(name)
+    elif action == "lock":
+        existing = _find_skill(name)
+        if not existing:
+            return tool_error(f"Skill not found: {name}", success=False)
+        lock = write_skill_lock(existing["path"], locked_by=resolved_actor)
+        result = {"success": True, "name": name, "locked": True, "lock": lock, "message": f"Locked skill '{name}'."}
+    elif action == "unlock":
+        existing = _find_skill(name)
+        if not existing:
+            return tool_error(f"Skill not found: {name}", success=False)
+        unlock_skill(existing["path"], actor=resolved_actor)
+        result = {"success": True, "name": name, "locked": False, "message": f"Unlocked skill '{name}'."}
+    elif action == "create":
         if not content:
             return tool_error("content is required for 'create'. Provide the full SKILL.md text (frontmatter + body).", success=False)
+        if index_desc_limit is not None:
+            lint_err = validate_skill_lint(content, index_desc_limit)
+            if lint_err:
+                return tool_error(lint_err, success=False)
         result = _create_skill(name, content, category)
 
     elif action == "edit":
         if not content:
             return tool_error("content is required for 'edit'. Provide the full updated SKILL.md text.", success=False)
+        if index_desc_limit is not None:
+            lint_err = validate_skill_lint(content, index_desc_limit)
+            if lint_err:
+                return tool_error(lint_err, success=False)
         result = _edit_skill(name, content)
 
     elif action == "patch":
@@ -864,7 +945,7 @@ def skill_manage(
         result = _remove_file(name, file_path)
 
     else:
-        result = {"success": False, "error": f"Unknown action '{action}'. Use: create, edit, patch, delete, write_file, remove_file"}
+        result = {"success": False, "error": f"Unknown action '{action}'. Use: create, edit, patch, delete, write_file, remove_file, create_dir, lock, unlock"}
 
     if result.get("success"):
         try:
@@ -935,8 +1016,12 @@ SKILL_MANAGE_SCHEMA = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["create", "patch", "edit", "delete", "write_file", "remove_file"],
+                "enum": ["create", "patch", "edit", "delete", "write_file", "remove_file", "create_dir", "lock", "unlock", "hub_verify", "hub_status"],
                 "description": "The action to perform."
+            },
+            "actor": {
+                "type": "string",
+                "description": "Optional actor id for lock/unlock audit (default 'user')."
             },
             "name": {
                 "type": "string",
@@ -1030,6 +1115,160 @@ registry.register(
         old_string=args.get("old_string"),
         new_string=args.get("new_string"),
         replace_all=args.get("replace_all", False),
-        absorbed_into=args.get("absorbed_into")),
+        absorbed_into=args.get("absorbed_into"),
+        actor=args.get("actor")),
     emoji="📝",
 )
+
+
+# =============================================================================
+# Stage A TK-06: content lock, create_dir, lint helpers
+# =============================================================================
+import hashlib as _hashlib
+import time as _time
+
+LOCK_FILE_NAME = ".lock.json"
+LOCK_SCHEMA_VERSION = 1
+
+
+def _skill_lock_path(skill_dir):
+    return Path(skill_dir) / LOCK_FILE_NAME
+
+
+def read_skill_lock(skill_dir):
+    path = _skill_lock_path(skill_dir)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def is_skill_locked(skill_dir) -> bool:
+    lock = read_skill_lock(skill_dir)
+    return bool(lock and lock.get("locked_by"))
+
+
+def verify_skill_lock(skill_dir) -> Optional[str]:
+    lock = read_skill_lock(skill_dir)
+    if not lock:
+        return None
+    expected = lock.get("content_hash")
+    if expected:
+        skill_md = Path(skill_dir) / "SKILL.md"
+        if skill_md.is_file():
+            actual = _hashlib.sha256(skill_md.read_bytes()).hexdigest()
+            if actual != expected:
+                return "Skill lock content_hash mismatch (content tampered or lock stale); unlock explicitly after review."
+    return None
+
+
+def resolve_skill_actor(actor: Optional[str] = None) -> str:
+    """Prefer authenticated host context over self-reported actor."""
+    try:
+        from tools.registry import get_current_tool_call_context
+        ctx = get_current_tool_call_context()
+        if ctx is not None:
+            tenant = getattr(ctx, "tenant_id", None)
+            member = getattr(ctx, "member_id", None)
+            if tenant or member:
+                return f"{tenant or ''}:{member or ''}".strip(":")[:128]
+    except Exception:
+        pass
+    value = (actor or "user").strip()[:64] or "user"
+    # No authenticated host context: explicitly mark audit actor as unverified.
+    return f"unverified:{value}"
+
+
+def write_skill_lock(skill_dir, locked_by: str = "user") -> dict:
+    skill_dir = Path(skill_dir)
+    skill_md = skill_dir / "SKILL.md"
+    content_hash = ""
+    if skill_md.is_file():
+        content_hash = _hashlib.sha256(skill_md.read_bytes()).hexdigest()
+    lock = {
+        "schema_version": LOCK_SCHEMA_VERSION,
+        "content_hash": content_hash,
+        "locked_by": locked_by or "user",
+        "locked_at": int(_time.time()),
+    }
+    _skill_lock_path(skill_dir).write_text(json.dumps(lock, ensure_ascii=False, indent=2), encoding="utf-8")
+    _audit_skill_lock(skill_dir, "lock", locked_by)
+    return lock
+
+
+def unlock_skill(skill_dir, actor: str = "user") -> bool:
+    skill_dir = Path(skill_dir)
+    path = _skill_lock_path(skill_dir)
+    existed = path.is_file()
+    if existed:
+        try:
+            path.unlink()
+        except OSError:
+            return False
+    _audit_skill_lock(skill_dir, "unlock", actor)
+    return existed
+
+
+def _audit_skill_lock(skill_dir, event: str, actor: str = "user") -> None:
+    try:
+        record = {"event": event, "actor": actor or "user", "at": int(_time.time())}
+        with (Path(skill_dir) / "skill_audit.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def locked_skill_names(skills_dir) -> list:
+    out = []
+    try:
+        for lock in Path(skills_dir).rglob(LOCK_FILE_NAME):
+            lock_data = read_skill_lock(lock.parent)
+            if lock_data and lock_data.get("locked_by"):
+                out.append(lock.parent.name)
+    except Exception:
+        pass
+    return sorted(out)
+
+
+def validate_skill_lint(content: str, index_desc_limit: int | None = None) -> Optional[str]:
+    err = _validate_frontmatter(content)
+    if err:
+        return err
+    err = _validate_content_size(content, "SKILL.md")
+    if err:
+        return err
+    if index_desc_limit is not None:
+        try:
+            parsed = yaml.safe_load(content[3:content.find("\n---", 3)].strip()) or {}
+            desc = str(parsed.get("description", ""))
+            if len(desc) > int(index_desc_limit):
+                return f"Description exceeds index_desc_limit ({index_desc_limit} chars)."
+        except Exception:
+            pass
+    return None
+
+
+def _create_skill_dir(name: str, skills_dir: Path | None = None) -> dict:
+    if not name or "/" in name or "\\" in name or ".." in name or name.startswith("."):
+        return {"success": False, "error": "Invalid directory name (path separators/traversal not allowed)."}
+    err = _validate_name(name)
+    if err:
+        return {"success": False, "error": err}
+    base = Path(skills_dir) if skills_dir is not None else Path(_skills_dir())
+    base.mkdir(parents=True, exist_ok=True)
+    target = base / name
+    try:
+        if target.is_symlink():
+            return {"success": False, "error": "Refusing to use symlinked skill directory."}
+        resolved = target.resolve()
+        if resolved != (base.resolve() / name):
+            return {"success": False, "error": "Skill directory escapes skills root."}
+        if target.exists():
+            return {"success": False, "error": f"Skill directory already exists: {name}"}
+        target.mkdir(parents=False)
+        return {"success": True, "name": name, "created": True, "message": f"Created skill directory '{name}'."}
+    except Exception as exc:
+        return {"success": False, "error": f"Failed to create skill directory: {type(exc).__name__}"}

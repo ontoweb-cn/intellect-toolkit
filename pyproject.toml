@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intellect-toolkit"
-version = "0.8.9"
+version = "0.8.20"
 description = "Intellect 工具层：工具注册表、MCP 工具服务、配置与安全基础件，可在无主程序环境中独立运行"
 readme = "README.md"
 requires-python = ">=3.12, <3.14"
@@ -28,6 +28,8 @@ intellect-tool-server = "python_tool_server.server:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0,<9", "pytest-timeout>=2.3,<3"]
+# Stage B TK-07: MCP 客户端 SDK 版本区间锁定（与 tools/lazy_deps.py MCP_SDK_SPEC 一致）。
+mcp = ["mcp>=1.26.0,<2"]
 
 [tool.setuptools]
 # 独立工程：包根就是仓库根，不再指向上级目录（主仓布局遗留的

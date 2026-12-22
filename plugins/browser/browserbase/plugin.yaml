@@ -5,3 +5,7 @@ author: ONTOWEB
 kind: backend
 provides_browser_providers:
   - browserbase
+schema_version: 2
+tier: official
+capabilities: [browser_provider]
+default: true

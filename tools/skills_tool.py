@@ -69,7 +69,11 @@ Usage:
 import json
 import logging
 
-from intellect_toolkit.intellect_constants import get_intellect_home, display_intellect_home
+from intellect_toolkit.intellect_constants import (
+    get_intellect_home,
+    get_intellect_home_override,
+    display_intellect_home,
+)
 import os
 import re
 from enum import Enum
@@ -88,8 +92,29 @@ logger = logging.getLogger(__name__)
 # All skills live in ~/.intellect/skills/ (seeded from bundled skills/ on install).
 # This is the single source of truth -- agent edits, hub installs, and bundled
 # skills all coexist here without polluting the git repo.
-INTELLECT_HOME = get_intellect_home()
-SKILLS_DIR = INTELLECT_HOME / "skills"
+_INITIAL_INTELLECT_HOME = get_intellect_home()
+_INITIAL_SKILLS_DIR = _INITIAL_INTELLECT_HOME / "skills"
+# Kept for backward-compatible imports/monkeypatching. Internal code must call
+# ``_skills_dir()`` so concurrent profile runs resolve per-context instead of
+# racing on these module globals.
+INTELLECT_HOME = _INITIAL_INTELLECT_HOME
+SKILLS_DIR = _INITIAL_SKILLS_DIR
+
+
+def _skills_dir() -> Path:
+    """Resolve the active skills directory dynamically.
+
+    Priority:
+      1. Context-local INTELLECT_HOME override (concurrent profile runs).
+      2. Module-level ``SKILLS_DIR`` when explicitly patched by callers/tests.
+      3. Live ``get_intellect_home()`` (env/default profile).
+    """
+    override = get_intellect_home_override()
+    if override:
+        return Path(override) / "skills"
+    if SKILLS_DIR != _INITIAL_SKILLS_DIR:
+        return Path(SKILLS_DIR)
+    return get_intellect_home() / "skills"
 
 # Anthropic-recommended limits for progressive disclosure efficiency
 MAX_NAME_LENGTH = 64
@@ -369,7 +394,7 @@ def _capture_required_environment_variables(
 def _is_gateway_surface() -> bool:
     if env_var_enabled("intellect_GATEWAY_SESSION"):
         return True
-    from gateway.session_context import get_session_env
+    from intellect_toolkit.session_context import get_session_env
     return bool(get_session_env("intellect_SESSION_PLATFORM"))
 
 
@@ -409,7 +434,7 @@ def _remaining_required_environment_names(
 
 def _gateway_setup_hint() -> str:
     try:
-        from gateway.platforms.base import GATEWAY_SECRET_CAPTURE_UNSUPPORTED_MESSAGE
+        from intellect_platform.platforms.base import GATEWAY_SECRET_CAPTURE_UNSUPPORTED_MESSAGE
 
         return GATEWAY_SECRET_CAPTURE_UNSUPPORTED_MESSAGE
     except Exception:
@@ -452,9 +477,8 @@ def _get_category_from_path(skill_path: Path) -> Optional[str]:
     For paths like: ~/.intellect/skills/mlops/axolotl/SKILL.md -> "mlops"
     Also works for external skill dirs configured via skills.external_dirs.
     """
-    # Try the module-level SKILLS_DIR first (respects monkeypatching in tests),
-    # then fall back to external dirs from config.
-    dirs_to_check = [SKILLS_DIR]
+    # Try the active profile skills dir first, then fall back to external dirs.
+    dirs_to_check = [_skills_dir()]
     try:
         from intellect_toolkit.agent.skill_utils import get_external_skills_dirs
         dirs_to_check.extend(get_external_skills_dirs())
@@ -519,7 +543,7 @@ def _get_session_platform() -> str:
     ``_is_skill_disabled`` respects ``intellect_SESSION_PLATFORM``.
     """
     try:
-        from gateway.session_context import get_session_env
+        from intellect_toolkit.session_context import get_session_env
         return get_session_env("intellect_SESSION_PLATFORM") or ""
     except Exception:
         return ""
@@ -568,16 +592,17 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
 
     # Scan local dir first, then external dirs (local takes precedence)
     # Scan order (later wins on name conflict): profile → team → project → member
+    skills_dir = _skills_dir()
     dirs_to_scan = []
-    if SKILLS_DIR.exists():
-        dirs_to_scan.append(SKILLS_DIR)
+    if skills_dir.exists():
+        dirs_to_scan.append(skills_dir)
 
     # ── Multi-user skill directories ────────────────────────────────────
     # Scan team skills/, project skills/, and member skills/ so that
     # skills defined in any layer are discoverable.  Later layers override
     # earlier ones on name conflict (handled by seen_names dedup in the
     # scan loop below).
-    _home = SKILLS_DIR.parent  # INTELLECT_HOME
+    _home = skills_dir.parent  # INTELLECT_HOME
     for _pattern, _label in [
         ("teams/*/skills", "team"),
         ("projects/*/skills", "project"),
@@ -664,8 +689,9 @@ def skills_list(category: str = None, task_id: str = None) -> str:
         JSON string with minimal skill info: name, description, category
     """
     try:
-        if not SKILLS_DIR.exists():
-            SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+        skills_dir = _skills_dir()
+        if not skills_dir.exists():
+            skills_dir.mkdir(parents=True, exist_ok=True)
             return json.dumps(
                 {
                     "success": True,
@@ -985,9 +1011,10 @@ def _skill_view_impl(
         from intellect_toolkit.agent.skill_utils import get_external_skills_dirs
 
         # Build list of all skill directories to search
+        skills_dir = _skills_dir()
         all_dirs = []
-        if SKILLS_DIR.exists():
-            all_dirs.append(SKILLS_DIR)
+        if skills_dir.exists():
+            all_dirs.append(skills_dir)
         all_dirs.extend(get_external_skills_dirs())
 
         if not all_dirs:
@@ -1107,7 +1134,7 @@ def _skill_view_impl(
         # Security: warn if skill is loaded from outside trusted directories
         # (local skills dir + configured external_dirs are all trusted)
         _outside_skills_dir = True
-        _trusted_dirs = [SKILLS_DIR.resolve()]
+        _trusted_dirs = [skills_dir.resolve()]
         try:
             _trusted_dirs.extend(d.resolve() for d in all_dirs[1:])
         except Exception:
@@ -1336,7 +1363,7 @@ def _skill_view_impl(
             linked_files["scripts"] = script_files
 
         try:
-            rel_path = str(skill_md.relative_to(SKILLS_DIR))
+            rel_path = str(skill_md.relative_to(skills_dir))
         except ValueError:
             # External skill — use path relative to the skill's own parent dir
             rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
@@ -1610,3 +1637,200 @@ registry.register(
     check_fn=check_skills_requirements,
     emoji="📚",
 )
+
+
+# =============================================================================
+# Stage A TK-06: auto_load resolver (profile/context-scoped, bounded)
+# =============================================================================
+
+DEFAULT_AUTO_LOAD_MAX_CHARS = 4000
+DEFAULT_AUTO_LOAD_MAX_SKILLS = 20
+
+
+def _load_auto_load_config(config=None):
+    if config is not None:
+        return config
+    try:
+        import yaml
+    except Exception:
+        return {}
+    path = os.environ.get("INTELLECT_CONFIG_PATH")
+    if not path:
+        try:
+            home = Path(os.environ.get("INTELLECT_HOME", str(Path.home() / ".intellect")))
+            path = str(home / "config.yaml")
+        except Exception:
+            return {}
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return {}
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.warning("auto_load config load failed: %s", exc)
+        return {}
+
+
+def _find_skill_body_for_auto_load(name: str, context: dict | None = None,
+                                   allow_external: bool = False):
+    try:
+        from intellect_toolkit.agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
+    except Exception:
+        get_external_skills_dirs = lambda: []
+        iter_skill_index_files = None
+    external_dirs = []
+    try:
+        external_dirs = [Path(d).resolve() for d in get_external_skills_dirs()]
+    except Exception:
+        pass
+    dirs = []
+    try:
+        dirs.append((_skills_dir(), False))
+    except Exception:
+        pass
+    for d in external_dirs:
+        dirs.append((d, True))
+    for base, is_external in dirs:
+        base = Path(base)
+        if not base.exists():
+            continue
+        if is_external and not allow_external:
+            continue
+        try:
+            if iter_skill_index_files is not None:
+                skill_files = iter_skill_index_files(base, "SKILL.md")
+            else:
+                skill_files = base.rglob("SKILL.md")
+            for skill_md in skill_files:
+                if skill_md.parent.name != name:
+                    continue
+                text = skill_md.read_text(encoding="utf-8")
+                frontmatter, body = _parse_frontmatter(text)
+                # Fail-closed provenance check: trusted .provenance.json
+                # sidecar (written by installers) and external-dir path win
+                # over self-reported frontmatter, which cannot downgrade trust.
+                fm_source = str(frontmatter.get("source", "") or "").strip().lower()
+                fm_tier = str(frontmatter.get("tier", "") or "").strip().lower()
+                fm_trust = str(frontmatter.get("trust_level", "") or "").strip().lower()
+                fm_external = (
+                    fm_tier == "external"
+                    or fm_trust == "external"
+                    or fm_source.startswith(("external:", "external/"))
+                    or fm_source == "external"
+                )
+                sidecar_external = False
+                prov_file = skill_md.parent / ".provenance.json"
+                if prov_file.is_file():
+                    try:
+                        import json as _json
+                        prov = _json.loads(prov_file.read_text(encoding="utf-8"))
+                        p_tier = str(prov.get("tier", "") or "").strip().lower()
+                        p_source = str(prov.get("source", "") or "").strip().lower()
+                        if p_tier not in ("", "official", "builtin", "trusted", "verified"):
+                            sidecar_external = True
+                        if p_source.startswith(("external:", "external/")) or p_source == "external":
+                            sidecar_external = True
+                    except Exception:
+                        # Malformed provenance sidecar -> fail-closed as external.
+                        sidecar_external = True
+                if (is_external or fm_external or sidecar_external) and not allow_external:
+                    continue
+                content = (body or "").strip() or str(frontmatter.get("description", "")).strip()
+                if content:
+                    return content
+        except Exception:
+            continue
+    return None
+
+
+def resolve_auto_load_skills(context: dict | None = None, config=None, max_chars: int | None = None):
+    """Resolve configured auto_load skills for a host context.
+
+    Default config is empty (no auto injection). Entries are stable-sorted by
+    (-priority, name), deduped by name, filtered by enabled/blocked and
+    tenant/profile scope, and bounded by max skills/chars with truncation flags.
+    """
+    context = context or {}
+    cfg = _load_auto_load_config(config)
+    skills_cfg = cfg.get("skills") if isinstance(cfg.get("skills"), dict) else {}
+    raw_entries = cfg.get("auto_load", skills_cfg.get("auto_load", []))
+    if not raw_entries:
+        return {"success": True, "skills": [], "count": 0, "truncated": False, "total_chars": 0}
+    if max_chars is None:
+        max_chars = cfg.get("auto_load_max_chars") or skills_cfg.get("auto_load_max_chars")
+        if max_chars is None:
+            env_val = os.environ.get("INTELLECT_AUTO_LOAD_MAX_CHARS")
+            max_chars = int(env_val) if env_val and env_val.isdigit() else DEFAULT_AUTO_LOAD_MAX_CHARS
+    max_chars = max(0, int(max_chars))
+    max_skills = int(cfg.get("auto_load_max_skills") or DEFAULT_AUTO_LOAD_MAX_SKILLS)
+    ctx_tenant = context.get("tenant_id")
+    ctx_profile = context.get("profile")
+    normalized = []
+    if not isinstance(raw_entries, (list, tuple)):
+        return {"success": True, "skills": [], "count": 0, "truncated": False, "total_chars": 0}
+    for item in raw_entries:
+        if isinstance(item, str):
+            entry = {"name": item}
+        elif isinstance(item, dict):
+            entry = dict(item)
+        else:
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        if entry.get("enabled", True) is False or entry.get("blocked", False) is True:
+            continue
+        ent_tenant = entry.get("tenant_id")
+        if ent_tenant and ent_tenant != ctx_tenant:
+            continue
+        ent_profile = entry.get("profile")
+        if ent_profile and ent_profile != ctx_profile:
+            continue
+        try:
+            priority = int(entry.get("priority", 0) or 0)
+        except Exception:
+            priority = 0
+        normalized.append((name, priority, entry))
+    normalized.sort(key=lambda pair: (-pair[1], pair[0]))
+    seen = set()
+    selected = []
+    for name, _priority, entry in normalized:
+        if name in seen:
+            continue
+        seen.add(name)
+        selected.append((name, entry))
+        if len(selected) >= max_skills:
+            break
+    out = []
+    used = 0
+    any_truncated = False
+    default_allow_external = bool(cfg.get("allow_external", skills_cfg.get("allow_external", False)))
+    for name, entry in selected:
+        allow_external = bool(entry.get("allow_external", default_allow_external))
+        content = _find_skill_body_for_auto_load(
+            name, context, allow_external=allow_external
+        )
+        if not content:
+            continue
+        remaining = max_chars - used
+        if remaining <= 0:
+            any_truncated = True
+            break
+        truncated = False
+        if len(content) > remaining:
+            content = content[:remaining]
+            truncated = True
+            any_truncated = True
+        used += len(content)
+        # Stamp resolved scope so host-side filtering cannot accidentally treat
+        # a tenant-scoped skill as global; preserve explicit global flag only.
+        out.append({
+            "name": name,
+            "content": content,
+            "truncated": truncated,
+            "tenant_id": entry.get("tenant_id") or ctx_tenant,
+            "profile": entry.get("profile") or ctx_profile,
+            "global": bool(entry.get("global", False)),
+        })
+    return {"success": True, "skills": out, "count": len(out), "truncated": any_truncated, "total_chars": used}

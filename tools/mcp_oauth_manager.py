@@ -36,11 +36,33 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from intellect_toolkit.intellect_constants import get_intellect_home
+
 logger = logging.getLogger(__name__)
+
+
+def _resolve_profile_home(profile_home: Any = None) -> str:
+    """Canonical profile-home key for manager entry lookups."""
+    if profile_home is None or str(profile_home).strip() == "":
+        raw: Any = get_intellect_home()
+    else:
+        raw = profile_home
+    try:
+        return os.path.realpath(os.path.expanduser(str(raw)))
+    except Exception:
+        return str(raw)
+
+
+def _profile_home_path(profile_home: Any = None) -> str:
+    """Filesystem path for profile-scoped token storage."""
+    if profile_home is None or str(profile_home).strip() == "":
+        return str(get_intellect_home())
+    return os.path.expanduser(str(profile_home))
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +92,7 @@ class _ProviderEntry:
 
     server_url: str
     oauth_config: Optional[dict]
+    profile_home: str = ""
     provider: Optional[Any] = None
     last_mtime_ns: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -107,9 +130,16 @@ def _make_intellect_provider_class() -> Optional[type]:
         (``src/utils/auth.ts:1320``, CC-1096 / GH#24317).
         """
 
-        def __init__(self, *args: Any, server_name: str = "", **kwargs: Any):
+        def __init__(
+            self,
+            *args: Any,
+            server_name: str = "",
+            profile_home: str = "",
+            **kwargs: Any,
+        ):
             super().__init__(*args, **kwargs)
             self._intellect_server_name = server_name
+            self._intellect_profile_home = profile_home
 
         async def _initialize(self) -> None:
             """Load stored tokens + client info AND seed token_expiry_time.
@@ -289,9 +319,16 @@ def _make_intellect_provider_class() -> Optional[type]:
             # Any failure here is non-fatal — we just log and proceed with
             # whatever state the SDK already has.
             try:
-                await get_manager().invalidate_if_disk_changed(
-                    self._intellect_server_name
-                )
+                profile_home = getattr(self, "_intellect_profile_home", "")
+                if profile_home:
+                    await get_manager().invalidate_if_disk_changed(
+                        self._intellect_server_name,
+                        profile_home=profile_home,
+                    )
+                else:
+                    await get_manager().invalidate_if_disk_changed(
+                        self._intellect_server_name
+                    )
             except Exception as exc:  # pragma: no cover — defensive
                 logger.debug(
                     "MCP OAuth '%s': pre-flow disk-watch failed (non-fatal): %s",
@@ -345,8 +382,22 @@ class MCPOAuthManager:
     """
 
     def __init__(self) -> None:
-        self._entries: dict[str, _ProviderEntry] = {}
+        # Keyed by (canonical_profile_home, server_name) so identical server
+        # names in different profiles never share providers/credentials.
+        self._entries: dict[tuple[str, str], _ProviderEntry] = {}
         self._entries_lock = threading.Lock()
+
+    @staticmethod
+    def _entry_key(server_name: str, profile_home: Any = None) -> tuple[str, str]:
+        return (_resolve_profile_home(profile_home), server_name)
+
+    def _get_entry(
+        self,
+        server_name: str,
+        profile_home: Any = None,
+    ) -> Optional[_ProviderEntry]:
+        with self._entries_lock:
+            return self._entries.get(self._entry_key(server_name, profile_home))
 
     # -- Provider construction / caching -------------------------------------
 
@@ -355,17 +406,21 @@ class MCPOAuthManager:
         server_name: str,
         server_url: str,
         oauth_config: Optional[dict],
+        profile_home: Any = None,
     ) -> Optional[Any]:
         """Return a cached OAuth provider for ``server_name`` or build one.
 
-        Idempotent: repeat calls with the same name return the same instance.
-        If ``server_url`` changes for a given name, the cached entry is
-        discarded and a fresh provider is built.
+        Idempotent per ``(profile_home, server_name)``: repeat calls with the
+        same profile + name return the same instance. If ``server_url``
+        changes for a given key, the cached entry is discarded and a fresh
+        provider is built.
 
         Returns None if the MCP SDK's OAuth support is unavailable.
         """
+        key = self._entry_key(server_name, profile_home)
+        path_home = _profile_home_path(profile_home)
         with self._entries_lock:
-            entry = self._entries.get(server_name)
+            entry = self._entries.get(key)
             if entry is not None and entry.server_url != server_url:
                 logger.info(
                     "MCP OAuth '%s': URL changed from %s to %s, discarding cache",
@@ -377,11 +432,14 @@ class MCPOAuthManager:
                 entry = _ProviderEntry(
                     server_url=server_url,
                     oauth_config=oauth_config,
+                    profile_home=path_home,
                 )
-                self._entries[server_name] = entry
+                self._entries[key] = entry
 
             if entry.provider is None:
-                entry.provider = self._build_provider(server_name, entry)
+                entry.provider = self._build_provider(
+                    server_name, entry, profile_home=path_home,
+                )
 
             return entry.provider
 
@@ -389,6 +447,7 @@ class MCPOAuthManager:
         self,
         server_name: str,
         entry: _ProviderEntry,
+        profile_home: Optional[str] = None,
     ) -> Optional[Any]:
         """Build the underlying OAuth provider.
 
@@ -421,7 +480,11 @@ class MCPOAuthManager:
             return None
 
         cfg = dict(entry.oauth_config or {})
-        storage = intellectTokenStorage(server_name)
+        token_profile = profile_home or entry.profile_home or None
+        if token_profile:
+            storage = intellectTokenStorage(server_name, profile_home=token_profile)
+        else:
+            storage = intellectTokenStorage(server_name)
 
         if not _is_interactive() and not storage.has_cached_tokens():
             logger.warning(
@@ -435,7 +498,7 @@ class MCPOAuthManager:
         client_metadata = _build_client_metadata(cfg)
         _maybe_preregister_client(storage, cfg, client_metadata)
 
-        return _intellect_PROVIDER_CLS(
+        provider_kwargs = dict(
             server_name=server_name,
             server_url=entry.server_url,
             client_metadata=client_metadata,
@@ -444,18 +507,28 @@ class MCPOAuthManager:
             callback_handler=_wait_for_callback,
             timeout=float(cfg.get("timeout", 300)),
         )
+        if token_profile:
+            provider_kwargs["profile_home"] = token_profile
+        return _intellect_PROVIDER_CLS(**provider_kwargs)
 
-    def remove(self, server_name: str) -> None:
+    def remove(self, server_name: str, profile_home: Any = None) -> None:
         """Evict the provider from cache AND delete tokens from disk.
 
         Called by ``intellect mcp remove <name>`` and (indirectly) by
         ``intellect mcp login <name>`` during forced re-auth.
         """
+        key = self._entry_key(server_name, profile_home)
         with self._entries_lock:
-            self._entries.pop(server_name, None)
+            entry = self._entries.pop(key, None)
+            if profile_home is None and entry is None:
+                # Legacy/test compatibility: drop any string-keyed entry.
+                self._entries.pop(server_name, None)  # type: ignore[arg-type]
 
         from tools.mcp_oauth import remove_oauth_tokens
-        remove_oauth_tokens(server_name)
+        if profile_home is not None:
+            remove_oauth_tokens(server_name, profile_home=profile_home)
+        else:
+            remove_oauth_tokens(server_name)
         logger.info(
             "MCP OAuth '%s': evicted from cache and removed from disk",
             server_name,
@@ -463,7 +536,11 @@ class MCPOAuthManager:
 
     # -- Disk watch ----------------------------------------------------------
 
-    async def invalidate_if_disk_changed(self, server_name: str) -> bool:
+    async def invalidate_if_disk_changed(
+        self,
+        server_name: str,
+        profile_home: Any = None,
+    ) -> bool:
         """If the tokens file on disk has a newer mtime than last-seen, force
         the MCP SDK provider to reload its in-memory state.
 
@@ -474,12 +551,15 @@ class MCPOAuthManager:
         """
         from tools.mcp_oauth import _get_token_dir, _safe_filename
 
-        entry = self._entries.get(server_name)
+        entry = self._get_entry(server_name, profile_home)
         if entry is None or entry.provider is None:
             return False
 
+        token_profile = entry.profile_home or (
+            _profile_home_path(profile_home) if profile_home is not None else None
+        )
         async with entry.lock:
-            tokens_path = _get_token_dir() / f"{_safe_filename(server_name)}.json"
+            tokens_path = _get_token_dir(token_profile) / f"{_safe_filename(server_name)}.json"
             try:
                 mtime_ns = tokens_path.stat().st_mtime_ns
             except (FileNotFoundError, OSError):
@@ -507,6 +587,7 @@ class MCPOAuthManager:
         self,
         server_name: str,
         failed_access_token: Optional[str] = None,
+        profile_home: Any = None,
     ) -> bool:
         """Handle a 401 from a tool call, deduplicated across concurrent callers.
 
@@ -521,7 +602,7 @@ class MCPOAuthManager:
         the same ``failed_access_token``, only one recovery attempt fires.
         Others await the same future.
         """
-        entry = self._entries.get(server_name)
+        entry = self._get_entry(server_name, profile_home)
         if entry is None or entry.provider is None:
             return False
 
@@ -533,13 +614,19 @@ class MCPOAuthManager:
             if pending is None:
                 pending = loop.create_future()
                 entry.pending_401[key] = pending
+                explicit_profile = profile_home is not None
 
                 async def _do_handle() -> None:
                     try:
                         # Step 1: Did disk change? Picks up external refresh.
-                        disk_changed = await self.invalidate_if_disk_changed(
-                            server_name
-                        )
+                        if explicit_profile:
+                            disk_changed = await self.invalidate_if_disk_changed(
+                                server_name, profile_home=profile_home,
+                            )
+                        else:
+                            disk_changed = await self.invalidate_if_disk_changed(
+                                server_name
+                            )
                         if disk_changed:
                             if not pending.done():
                                 pending.set_result(True)

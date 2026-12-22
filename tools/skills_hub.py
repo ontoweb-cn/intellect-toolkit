@@ -13,6 +13,7 @@ This is a library module (not an agent tool). It provides:
 Used by intellect_cli/skills_hub.py for CLI commands and the /skills slash command.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -20,12 +21,15 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from intellect_toolkit.intellect_constants import get_intellect_home
+from intellect_toolkit.intellect_constants import get_intellect_home, get_intellect_home_override
 from intellect_toolkit.agent.skill_utils import is_excluded_skill_path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -33,8 +37,14 @@ from urllib.parse import urljoin, urlparse, urlunparse
 import httpx
 import yaml
 
+try:  # POSIX profile lock; Windows fallback below.
+    import fcntl
+except ImportError:  # pragma: no cover - platform fallback
+    fcntl = None
+
 from tools.skills_guard import (
     ScanResult, content_hash, TRUSTED_REPOS,
+    scan_skill, should_allow_install, resolve_source_tier, external_tier_decision,
 )
 from tools.url_safety import is_safe_url
 from tools.website_policy import check_website_access
@@ -43,23 +53,248 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Paths
+# Paths (resolved dynamically per profile/context; never frozen at import)
 # ---------------------------------------------------------------------------
 
-INTELLECT_HOME = get_intellect_home()
-SKILLS_DIR = INTELLECT_HOME / "skills"
-HUB_DIR = SKILLS_DIR / ".hub"
-LOCK_FILE = HUB_DIR / "lock.json"
-QUARANTINE_DIR = HUB_DIR / "quarantine"
-AUDIT_LOG = HUB_DIR / "audit.log"
-TAPS_FILE = HUB_DIR / "taps.json"
-INDEX_CACHE_DIR = HUB_DIR / "index-cache"
+_INITIAL_INTELLECT_HOME = get_intellect_home()
+_INITIAL_SKILLS_DIR = _INITIAL_INTELLECT_HOME / "skills"
+_LOCK_DEPTH = threading.local()
 
 # Cache duration for remote index fetches
 INDEX_CACHE_TTL = 3600  # 1 hour
+intellect_INDEX_TTL = 6 * 3600  # 6 hours
 
 _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _MAX_SKILL_FETCH_REDIRECTS = 5
+
+
+def _skills_dir() -> Path:
+    """Resolve the active skills directory dynamically (profile/context aware)."""
+    override = get_intellect_home_override()
+    if override:
+        return Path(override) / "skills"
+    return get_intellect_home() / "skills"
+
+
+def _hub_dir() -> Path:
+    return _skills_dir() / ".hub"
+
+
+def _lock_file() -> Path:
+    return _hub_dir() / "lock.json"
+
+
+def _quarantine_dir() -> Path:
+    return _hub_dir() / "quarantine"
+
+
+def _audit_log_path() -> Path:
+    return _hub_dir() / "audit.log"
+
+
+def _audit_jsonl_path() -> Path:
+    return _hub_dir() / "audit.jsonl"
+
+
+def _taps_file() -> Path:
+    return _hub_dir() / "taps.json"
+
+
+def _index_cache_dir() -> Path:
+    return _hub_dir() / "index-cache"
+
+
+def _staging_dir() -> Path:
+    return _hub_dir() / "staging"
+
+
+def _backups_dir() -> Path:
+    return _hub_dir() / "backups"
+
+
+def __getattr__(name: str):
+    """Backward-compatible dynamic path attributes (no frozen module state)."""
+    mapping = {
+        "INTELLECT_HOME": get_intellect_home,
+        "SKILLS_DIR": _skills_dir,
+        "HUB_DIR": _hub_dir,
+        "LOCK_FILE": _lock_file,
+        "QUARANTINE_DIR": _quarantine_dir,
+        "AUDIT_LOG": _audit_log_path,
+        "TAPS_FILE": _taps_file,
+        "INDEX_CACHE_DIR": _index_cache_dir,
+    }
+    getter = mapping.get(name)
+    if getter is not None:
+        return getter()
+    raise AttributeError(name)
+
+
+@contextlib.contextmanager
+def profile_lock(timeout: Optional[float] = None):
+    """Serialize hub mutations per profile; reentrant for the same profile/thread."""
+    hub = _hub_dir()
+    hub.mkdir(parents=True, exist_ok=True)
+    lock_path = hub / ".skills.lock"
+    lock_key = str(lock_path.resolve())
+    stack = getattr(_LOCK_DEPTH, "stack", None)
+    if stack is None:
+        stack = []
+        _LOCK_DEPTH.stack = stack
+    if lock_key in stack:
+        stack.append(lock_key)
+        try:
+            yield
+        finally:
+            stack.pop()
+        return
+
+    if timeout is None:
+        env_val = os.environ.get("INTELLECT_SKILLS_LOCK_TIMEOUT", "10")
+        try:
+            timeout = float(env_val)
+        except ValueError:
+            timeout = 10.0
+
+    fd = None
+    acquired = False
+    try:
+        if fcntl is not None:
+            fd = open(lock_path, "a+")
+            deadline = time.monotonic() + max(0.0, timeout)
+            while True:
+                try:
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out acquiring skills profile lock after {timeout}s"
+                        )
+                    time.sleep(0.05)
+        else:  # pragma: no cover - Windows fallback
+            import msvcrt
+            fd = open(lock_path, "a+b")
+            deadline = time.monotonic() + max(0.0, timeout)
+            while True:
+                try:
+                    fd.seek(0)
+                    msvcrt.locking(fd.fileno(), msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out acquiring skills profile lock after {timeout}s"
+                        )
+                    time.sleep(0.05)
+        stack.append(lock_key)
+        try:
+            yield
+        finally:
+            stack.pop()
+    finally:
+        if fd is not None:
+            try:
+                if acquired and fcntl is not None:
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+                elif acquired:  # pragma: no cover
+                    import msvcrt
+                    fd.seek(0)
+                    msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                fd.close()
+            except OSError:
+                pass
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+_SKILL_META_FILES = {".lock.json", "skill_audit.jsonl"}
+
+
+def _content_sha256(skill_path: Path) -> str:
+    """Full 64-hex SHA-256 over sorted relative paths + contents (excludes meta files)."""
+    h = hashlib.sha256()
+    if skill_path.is_dir():
+        for f in sorted(skill_path.rglob("*")):
+            if f.is_file():
+                try:
+                    rel = f.relative_to(skill_path).as_posix()
+                    if rel in _SKILL_META_FILES:
+                        continue
+                    h.update(rel.encode("utf-8"))
+                    h.update(b"\x00")
+                    h.update(f.read_bytes())
+                except OSError:
+                    continue
+    elif skill_path.is_file():
+        h.update(skill_path.read_bytes())
+    return h.hexdigest()
+
+
+def _content_legacy_hash(skill_path: Path) -> str:
+    """Legacy sha256:<16hex> hash matching skills_guard.content_hash (excludes meta files)."""
+    return f"sha256:{_content_sha256(skill_path)[:16]}"
+
+
+def _bundle_sha256(bundle: "SkillBundle") -> str:
+    h = hashlib.sha256()
+    for rel_path in sorted(bundle.files):
+        h.update(rel_path.encode("utf-8"))
+        h.update(b"\x00")
+        content = bundle.files[rel_path]
+        if isinstance(content, bytes):
+            h.update(content)
+        else:
+            h.update(content.encode("utf-8"))
+    return h.hexdigest()
+
+
+class LockFileError(RuntimeError):
+    """Raised when lock.json is corrupt, unreadable or has an unsupported shape."""
+
+
+class AuditError(RuntimeError):
+    """Raised when a structured audit event cannot be persisted."""
+
+
+def _normalize_expected_hash(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if normalized.startswith("sha256:"):
+        normalized = normalized[len("sha256:"):]
+    if not re.fullmatch(r"[0-9a-f]{16,64}", normalized):
+        raise ValueError("expected_sha256 must be a hex SHA-256 value")
+    return normalized
+
+
+def _hash_matches(expected: Optional[str], actual_full: str, actual_legacy: str = "") -> bool:
+    if expected is None:
+        return True
+    expected = expected.lower()
+    if len(expected) == 64:
+        return expected == actual_full.lower()
+    return actual_full.lower().startswith(expected) or actual_legacy.lower() in {expected, f"sha256:{expected}"}
 
 
 # ---------------------------------------------------------------------------
@@ -175,9 +410,9 @@ def _resolve_lock_install_path(install_path: str, skill_name: str) -> Path:
        and ``rmtree(SKILLS_DIR)`` would wipe every installed skill.
     """
     normalized = _normalize_lock_install_path(install_path, skill_name)
-    skills_root = SKILLS_DIR.resolve()
+    skills_root = _skills_dir().resolve()
 
-    target = SKILLS_DIR
+    target = _skills_dir()
     for part in normalized.split("/"):
         target = target / part
         if _is_path_redirect(target):
@@ -189,9 +424,38 @@ def _resolve_lock_install_path(install_path: str, skill_name: str) -> Path:
     return target
 
 
-def _guarded_http_get(url: str, *, timeout: int = 20) -> Optional[httpx.Response]:
-    """Fetch a URL with SSRF and redirect-target validation."""
+def _guarded_http_get(
+    url: str,
+    *,
+    timeout: int = 20,
+    headers: Optional[Dict[str, str]] = None,
+    params: Optional[Dict[str, Any]] = None,
+    follow_redirects: bool = False,
+    **_kwargs: Any,
+) -> Optional[httpx.Response]:
+    """Fetch a URL via the SSRF-safe client with manual redirect validation.
+
+    Every network GET in the hub goes through this helper: pre-flight URL/peer
+    checks, website policy, and redirect targets are re-validated on each hop.
+    """
     current_url = url
+    request_params = params
+    current_headers = dict(headers) if headers is not None else None
+
+    def _origin(u: str) -> tuple:
+        parsed = urlparse(u)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        if port is None:
+            port = 443 if scheme == "https" else 80 if scheme == "http" else None
+        return (scheme, host, port)
+
+    initial_origin = _origin(url)
+    sensitive_headers = {
+        "authorization", "proxy-authorization", "cookie", "set-cookie",
+        "x-api-key", "x-auth-token", "x-access-token", "x-token",
+    }
 
     for _ in range(_MAX_SKILL_FETCH_REDIRECTS + 1):
         if not is_safe_url(current_url):
@@ -214,7 +478,12 @@ def _guarded_http_get(url: str, *, timeout: int = 20) -> Optional[httpx.Response
             # live connection lands on a private IP (TTL=0 attack).
             from tools.safe_http import safe_httpx_client, SSRFConnectBlocked
             with safe_httpx_client(timeout=timeout) as safe_client:
-                resp = safe_client.get(current_url, follow_redirects=False)
+                resp = safe_client.get(
+                    current_url,
+                    headers=current_headers,
+                    params=request_params,
+                    follow_redirects=False,
+                )
         except (httpx.HTTPError, SSRFConnectBlocked, OSError) as exc:
             logger.debug("Skills Hub fetch failed for %s: %s", current_url, exc)
             return None
@@ -223,7 +492,14 @@ def _guarded_http_get(url: str, *, timeout: int = 20) -> Optional[httpx.Response
             location = getattr(resp, "headers", {}).get("location")
             if not location:
                 return None
-            current_url = urljoin(current_url, location)
+            next_url = urljoin(current_url, location)
+            if current_headers and _origin(next_url) != initial_origin:
+                current_headers = {
+                    k: v for k, v in current_headers.items()
+                    if k.lower() not in sensitive_headers
+                }
+            current_url = next_url
+            request_params = None
             continue
 
         return resp
@@ -351,7 +627,7 @@ class GitHubAuth:
                 },
                 timeout=10,
             )
-            if resp.status_code == 201:
+            if resp is not None and resp.status_code == 201:
                 return resp.json().get("token")
         except Exception as e:
             logger.debug(f"GitHub App auth failed: {e}")
@@ -557,8 +833,8 @@ class GitHubSource(SkillSource):
 
         url = f"https://api.github.com/repos/{repo}/contents/{path.rstrip('/')}"
         try:
-            resp = httpx.get(url, headers=self.auth.get_headers(), timeout=15, follow_redirects=True)
-            if resp.status_code != 200:
+            resp = _guarded_http_get(url, headers=self.auth.get_headers(), timeout=15, follow_redirects=True)
+            if resp is None or resp.status_code != 200:
                 return []
         except httpx.HTTPError:
             return []
@@ -611,11 +887,11 @@ class GitHubSource(SkillSource):
 
         # Resolve default branch
         try:
-            resp = httpx.get(
+            resp = _guarded_http_get(
                 f"https://api.github.com/repos/{repo}",
                 headers=headers, timeout=15, follow_redirects=True,
             )
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 self._check_rate_limit_response(resp)
                 return None
             default_branch = resp.json().get("default_branch", "main")
@@ -624,12 +900,12 @@ class GitHubSource(SkillSource):
 
         # Fetch recursive tree
         try:
-            resp = httpx.get(
+            resp = _guarded_http_get(
                 f"https://api.github.com/repos/{repo}/git/trees/{default_branch}",
                 params={"recursive": "1"},
                 headers=headers, timeout=30, follow_redirects=True,
             )
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 self._check_rate_limit_response(resp)
                 return None
             tree_data = resp.json()
@@ -645,7 +921,7 @@ class GitHubSource(SkillSource):
 
     def _check_rate_limit_response(self, resp: "httpx.Response") -> None:
         """Flag the instance as rate-limited when GitHub returns 403 + exhausted quota."""
-        if resp.status_code == 403:
+        if resp is not None and resp.status_code == 403:
             remaining = resp.headers.get("X-RateLimit-Remaining", "")
             if remaining == "0":
                 self._rate_limited = True
@@ -715,8 +991,8 @@ class GitHubSource(SkillSource):
         """Recursively download via Contents API (fallback)."""
         url = f"https://api.github.com/repos/{repo}/contents/{path.rstrip('/')}"
         try:
-            resp = httpx.get(url, headers=self.auth.get_headers(), timeout=15, follow_redirects=True)
-            if resp.status_code != 200:
+            resp = _guarded_http_get(url, headers=self.auth.get_headers(), timeout=15, follow_redirects=True)
+            if resp is None or resp.status_code != 200:
                 logger.debug("Contents API returned %d for %s/%s", resp.status_code, repo, path)
                 return {}
         except httpx.HTTPError:
@@ -775,12 +1051,12 @@ class GitHubSource(SkillSource):
         """Fetch a single file's content from GitHub."""
         url = f"https://api.github.com/repos/{repo}/contents/{path}"
         try:
-            resp = httpx.get(
+            resp = _guarded_http_get(
                 url,
                 headers={**self.auth.get_headers(), "Accept": "application/vnd.github.v3.raw"},
                 timeout=15, follow_redirects=True,
             )
-            if resp.status_code == 200:
+            if resp is not None and resp.status_code == 200:
                 return resp.text
             self._check_rate_limit_response(resp)
         except httpx.HTTPError as e:
@@ -844,7 +1120,7 @@ class GitHubSource(SkillSource):
 
     def _read_cache(self, key: str) -> Optional[list]:
         """Read cached index if not expired."""
-        cache_file = INDEX_CACHE_DIR / f"{key}.json"
+        cache_file = _index_cache_dir() / f"{key}.json"
         if not cache_file.exists():
             return None
         try:
@@ -857,8 +1133,8 @@ class GitHubSource(SkillSource):
 
     def _write_cache(self, key: str, data: list) -> None:
         """Write index data to cache."""
-        INDEX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cache_file = INDEX_CACHE_DIR / f"{key}.json"
+        _index_cache_dir().mkdir(parents=True, exist_ok=True)
+        cache_file = _index_cache_dir() / f"{key}.json"
         try:
             cache_file.write_text(json.dumps(data, ensure_ascii=False))
         except OSError as e:
@@ -1346,12 +1622,12 @@ class SkillsShSource(SkillSource):
             return [SkillMeta(**item) for item in cached][:limit]
 
         try:
-            resp = httpx.get(
+            resp = _guarded_http_get(
                 self.SEARCH_URL,
                 params={"q": query, "limit": limit},
                 timeout=20,
             )
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return []
             data = resp.json()
         except (httpx.HTTPError, json.JSONDecodeError):
@@ -1423,13 +1699,13 @@ class SkillsShSource(SkillSource):
         # Step 1: fetch the sitemap index → list of skill-sitemap URLs.
         skill_sitemap_urls: List[str] = []
         try:
-            resp = httpx.get(
+            resp = _guarded_http_get(
                 self.SITEMAP_INDEX_URL,
                 timeout=20,
                 follow_redirects=True,
                 headers=sitemap_headers,
             )
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return self._featured_skills(limit)
             for match in self._SITEMAP_LOC_RE.finditer(resp.text):
                 loc = match.group(1).strip()
@@ -1447,13 +1723,13 @@ class SkillsShSource(SkillSource):
         results: List[SkillMeta] = []
         for sitemap_url in skill_sitemap_urls:
             try:
-                resp = httpx.get(
+                resp = _guarded_http_get(
                     sitemap_url,
                     timeout=30,
                     follow_redirects=True,
                     headers=sitemap_headers,
                 )
-                if resp.status_code != 200:
+                if resp is None or resp.status_code != 200:
                     continue
             except httpx.HTTPError:
                 continue
@@ -1497,8 +1773,8 @@ class SkillsShSource(SkillSource):
             return [SkillMeta(**item) for item in cached][:limit]
 
         try:
-            resp = httpx.get(self.BASE_URL, timeout=20)
-            if resp.status_code != 200:
+            resp = _guarded_http_get(self.BASE_URL, timeout=20)
+            if resp is None or resp.status_code != 200:
                 return []
         except httpx.HTTPError:
             return []
@@ -1573,8 +1849,8 @@ class SkillsShSource(SkillSource):
             return cached
 
         try:
-            resp = httpx.get(f"{self.BASE_URL}/{identifier}", timeout=20)
-            if resp.status_code != 200:
+            resp = _guarded_http_get(f"{self.BASE_URL}/{identifier}", timeout=20)
+            if resp is None or resp.status_code != 200:
                 return None
         except httpx.HTTPError:
             return None
@@ -1659,9 +1935,9 @@ class SkillsShSource(SkillSource):
         # Fallback: scan repo root for directories that might contain skills
         try:
             root_url = f"https://api.github.com/repos/{repo}/contents/"
-            resp = httpx.get(root_url, headers=self.github.auth.get_headers(),
+            resp = _guarded_http_get(root_url, headers=self.github.auth.get_headers(),
                              timeout=15, follow_redirects=True)
-            if resp.status_code == 200:
+            if resp is not None and resp.status_code == 200:
                 entries = resp.json()
                 if isinstance(entries, list):
                     for entry in entries:
@@ -2064,12 +2340,12 @@ class ClawHubSource(SkillSource):
             )
 
         try:
-            resp = httpx.get(
+            resp = _guarded_http_get(
                 f"{self.BASE_URL}/skills",
                 params={"search": query, "limit": limit},
                 timeout=15,
             )
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return []
             data = resp.json()
         except (httpx.HTTPError, json.JSONDecodeError):
@@ -2195,8 +2471,8 @@ class ClawHubSource(SkillSource):
                 params["cursor"] = cursor
 
             try:
-                resp = httpx.get(f"{self.BASE_URL}/skills", params=params, timeout=30)
-                if resp.status_code != 200:
+                resp = _guarded_http_get(f"{self.BASE_URL}/skills", params=params, timeout=30)
+                if resp is None or resp.status_code != 200:
                     break
                 data = resp.json()
             except (httpx.HTTPError, json.JSONDecodeError):
@@ -2232,8 +2508,8 @@ class ClawHubSource(SkillSource):
 
     def _get_json(self, url: str, timeout: int = 20) -> Optional[Any]:
         try:
-            resp = httpx.get(url, timeout=timeout)
-            if resp.status_code != 200:
+            resp = _guarded_http_get(url, timeout=timeout)
+            if resp is None or resp.status_code != 200:
                 return None
             return resp.json()
         except (httpx.HTTPError, json.JSONDecodeError):
@@ -2301,13 +2577,13 @@ class ClawHubSource(SkillSource):
         max_retries = 3
         for attempt in range(max_retries):
             try:
-                resp = httpx.get(
+                resp = _guarded_http_get(
                     f"{self.BASE_URL}/download",
                     params={"slug": slug, "version": version},
                     timeout=30,
                     follow_redirects=True,
                 )
-                if resp.status_code == 429:
+                if resp is not None and resp.status_code == 429:
                     try:
                         retry_after = int(resp.headers.get("retry-after", "5"))
                     except (ValueError, TypeError):
@@ -2319,8 +2595,9 @@ class ClawHubSource(SkillSource):
                     )
                     time.sleep(retry_after)
                     continue
-                if resp.status_code != 200:
-                    logger.debug("ClawHub ZIP download for %s v%s returned %s", slug, version, resp.status_code)
+                if resp is None or resp.status_code != 200:
+                    status = resp.status_code if resp is not None else "no-response"
+                    logger.debug("ClawHub ZIP download for %s v%s returned %s", slug, version, status)
                     return files
 
                 with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
@@ -2444,12 +2721,12 @@ class ClaudeMarketplaceSource(SkillSource):
 
         url = f"https://api.github.com/repos/{repo}/contents/.claude-plugin/marketplace.json"
         try:
-            resp = httpx.get(
+            resp = _guarded_http_get(
                 url,
                 headers={**self.auth.get_headers(), "Accept": "application/vnd.github.v3.raw"},
                 timeout=15,
             )
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return []
             data = json.loads(resp.text)
         except (httpx.HTTPError, json.JSONDecodeError):
@@ -2562,8 +2839,8 @@ class LobeHubSource(SkillSource):
             return cached
 
         try:
-            resp = httpx.get(self.INDEX_URL, timeout=30)
-            if resp.status_code != 200:
+            resp = _guarded_http_get(self.INDEX_URL, timeout=30)
+            if resp is None or resp.status_code != 200:
                 return None
             data = resp.json()
         except (httpx.HTTPError, json.JSONDecodeError):
@@ -2576,8 +2853,8 @@ class LobeHubSource(SkillSource):
         """Fetch a single agent's JSON file."""
         url = f"https://chat-agents.lobehub.com/{agent_id}.json"
         try:
-            resp = httpx.get(url, timeout=15)
-            if resp.status_code == 200:
+            resp = _guarded_http_get(url, timeout=15)
+            if resp is not None and resp.status_code == 200:
                 return resp.json()
         except (httpx.HTTPError, json.JSONDecodeError) as e:
             logger.debug("LobeHub agent fetch failed: %s", e)
@@ -2651,8 +2928,8 @@ class BrowseShSource(SkillSource):
         if cached is not None:
             return cached
         try:
-            resp = httpx.get(self.CATALOG_URL, timeout=20)
-            if resp.status_code != 200:
+            resp = _guarded_http_get(self.CATALOG_URL, timeout=20)
+            if resp is None or resp.status_code != 200:
                 return []
             data = resp.json()
         except (httpx.HTTPError, json.JSONDecodeError):
@@ -2737,8 +3014,8 @@ class BrowseShSource(SkillSource):
         if not md_url:
             return None
         try:
-            resp = httpx.get(md_url, timeout=20, follow_redirects=True)
-            if resp.status_code != 200:
+            resp = _guarded_http_get(md_url, timeout=20, follow_redirects=True)
+            if resp is None or resp.status_code != 200:
                 return None
             content = resp.text
         except httpx.HTTPError:
@@ -2768,12 +3045,12 @@ class BrowseShSource(SkillSource):
         ``sourceUrl`` (some entries may), use it directly.
         """
         try:
-            detail = httpx.get(
+            detail = _guarded_http_get(
                 self.SKILL_DETAIL_URL.format(slug=slug),
                 timeout=20,
                 follow_redirects=True,
             )
-            if detail.status_code == 200:
+            if detail is not None and detail.status_code == 200:
                 data = detail.json()
                 if isinstance(data, dict):
                     md_url = data.get("skillMdUrl")
@@ -2974,7 +3251,7 @@ class OptionalSkillSource(SkillSource):
 
 def _read_index_cache(key: str) -> Optional[Any]:
     """Read cached data if not expired."""
-    cache_file = INDEX_CACHE_DIR / f"{key}.json"
+    cache_file = _index_cache_dir() / f"{key}.json"
     if not cache_file.exists():
         return None
     try:
@@ -2988,17 +3265,17 @@ def _read_index_cache(key: str) -> Optional[Any]:
 
 def _write_index_cache(key: str, data: Any) -> None:
     """Write data to cache."""
-    INDEX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _index_cache_dir().mkdir(parents=True, exist_ok=True)
     # Ensure .ignore exists so ripgrep (and tools respecting .ignore) skip
     # this directory.  Cache files contain unvetted community content that
     # could include adversarial text (prompt injection via catalog entries).
-    ignore_file = HUB_DIR / ".ignore"
+    ignore_file = _hub_dir() / ".ignore"
     if not ignore_file.exists():
         try:
             ignore_file.write_text("# Exclude hub internals from search tools\n*\n")
         except OSError:
             pass
-    cache_file = INDEX_CACHE_DIR / f"{key}.json"
+    cache_file = _index_cache_dir() / f"{key}.json"
     try:
         cache_file.write_text(json.dumps(data, ensure_ascii=False, default=str))
     except OSError as e:
@@ -3024,23 +3301,107 @@ def _skill_meta_to_dict(meta: SkillMeta) -> dict:
 # Lock file management
 # ---------------------------------------------------------------------------
 
+LOCK_SCHEMA_VERSION = 2
+
+_AUDIT_SENSITIVE_PATTERNS = [
+    re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+"),
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"),
+    re.compile(r"(?i)((?:api[_-]?key|token|secret|password|passwd|pwd)\s*[:=]\s*)[^\s,;]+"),
+    re.compile(r"(?i)((?:x-api-key|x-auth-token|x-access-token|cookie|set-cookie)\s*[:=]\s*)[^\s,;]+"),
+    re.compile(r"(?i)([?&](?:sig|signature|access_token|refresh_token|api_key|key)=)[^&\s]+"),
+    re.compile(r"(?i)\bsk-[A-Za-z0-9_\-]{8,}\b"),
+    re.compile(r"(?i)\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"),
+]
+
+
+def _redact_audit_text(value: Any, *, limit: int = 256) -> str:
+    text = "" if value is None else str(value)
+    text = text.replace("\r", " ").replace("\n", " ")
+    for pattern in _AUDIT_SENSITIVE_PATTERNS:
+        if pattern.groups:
+            text = pattern.sub(lambda m: f"{m.group(1)}[REDACTED]", text)
+        else:
+            text = pattern.sub("[REDACTED]", text)
+    return text[:limit]
+
+
+def _redact_audit_value(value: Any, *, depth: int = 0) -> Any:
+    if depth >= 4:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        out = {}
+        for idx, (key, item) in enumerate(value.items()):
+            if idx >= 64:
+                out["_truncated"] = True
+                break
+            key_text = _redact_audit_text(key, limit=64)
+            if re.search(r"(?i)token|secret|password|authorization|api[_-]?key|cookie", key_text):
+                out[key_text] = "[REDACTED]"
+            else:
+                out[key_text] = _redact_audit_value(item, depth=depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_redact_audit_value(v, depth=depth + 1) for v in list(value)[:64]]
+    if isinstance(value, str):
+        return _redact_audit_text(value, limit=512)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _redact_audit_text(value, limit=512)
+
+
+def _sanitize_lock_metadata(metadata: Any) -> dict:
+    clean = _redact_audit_value(metadata if isinstance(metadata, dict) else {})
+    return clean if isinstance(clean, dict) else {}
+
+
+def _sanitize_provenance(provenance: Any) -> Optional[dict]:
+    if not isinstance(provenance, dict):
+        return None
+    out = {}
+    for key in ("schema_version", "recorded_at"):
+        val = provenance.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[key] = val
+    for key in ("source", "tier", "identifier"):
+        if key in provenance and provenance.get(key) is not None:
+            out[key] = _redact_audit_text(provenance.get(key), limit=256)
+    return out
+
+
 class HubLockFile:
-    """Manages skills/.hub/lock.json — tracks provenance of installed hub skills."""
+    """Manages skills/.hub/lock.json (v2 with v1 read compatibility)."""
 
-    def __init__(self, path: Path = LOCK_FILE):
-        self.path = path
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path is not None else _lock_file()
 
-    def load(self) -> dict:
+    def load(self, *, strict: bool = True) -> dict:
         if not self.path.exists():
-            return {"version": 1, "installed": {}}
+            return {"version": LOCK_SCHEMA_VERSION, "installed": {}}
         try:
-            return json.loads(self.path.read_text())
-        except (json.JSONDecodeError, OSError):
-            return {"version": 1, "installed": {}}
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+            if strict:
+                raise LockFileError("lock_invalid: unreadable or corrupt lock file") from exc
+            return {"version": LOCK_SCHEMA_VERSION, "installed": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("installed"), dict):
+            if strict:
+                raise LockFileError("lock_invalid: malformed lock structure")
+            return {"version": LOCK_SCHEMA_VERSION, "installed": {}}
+        version = data.get("version", 1)
+        if version not in (1, 2):
+            if strict:
+                raise LockFileError(f"lock_invalid: unsupported lock version {version!r}")
+            return {"version": LOCK_SCHEMA_VERSION, "installed": {}}
+        return data
 
     def save(self, data: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        if not isinstance(data, dict) or not isinstance(data.get("installed"), dict):
+            raise LockFileError("lock_invalid: malformed lock structure")
+        out = dict(data)
+        out["version"] = LOCK_SCHEMA_VERSION
+        with profile_lock():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(self.path, json.dumps(out, indent=2, ensure_ascii=False) + "\n")
 
     def record_install(
         self,
@@ -3053,42 +3414,58 @@ class HubLockFile:
         install_path: str,
         files: List[str],
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        url: str = "",
+        tier: Optional[str] = None,
+        sha256: Optional[str] = None,
+        installed_at: Optional[str] = None,
+        verified_at: Optional[str] = None,
     ) -> None:
-        # Validate both the skill name and the install path SHAPE before
-        # writing into lock.json. A poisoned lock entry is the precondition
-        # for the uninstall_skill rmtree-escape; reject malformed input at
-        # write time so the file never carries the bad state.
         safe_name = _validate_skill_name(name)
         safe_install_path = _normalize_lock_install_path(install_path, safe_name)
-        data = self.load()
-        data["installed"][safe_name] = {
-            "source": source,
-            "identifier": identifier,
-            "trust_level": trust_level,
-            "scan_verdict": scan_verdict,
-            "content_hash": skill_hash,
-            "install_path": safe_install_path,
-            "files": files,
-            "metadata": metadata or {},
-            "installed_at": datetime.now(timezone.utc).isoformat(),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        self.save(data)
+        with profile_lock():
+            data = self.load()
+            data.setdefault("version", LOCK_SCHEMA_VERSION)
+            existing = data["installed"].get(safe_name)
+            existing = existing if isinstance(existing, dict) else {}
+            now = datetime.now(timezone.utc).isoformat()
+            resolved_tier = tier or resolve_source_tier(source or "", trust_level)
+            entry = {
+                "source": source or "",
+                "url": _redact_audit_text(url or "", limit=512),
+                "tier": resolved_tier,
+                "identifier": identifier or "",
+                "trust_level": trust_level or resolved_tier,
+                "scan_verdict": scan_verdict or "",
+                "sha256": (sha256 or "").lower(),
+                "content_hash": skill_hash or "",
+                "install_path": safe_install_path,
+                "files": sorted(str(f) for f in (files or [])),
+                "metadata": _sanitize_lock_metadata(metadata),
+                "installed_at": installed_at or existing.get("installed_at") or now,
+                "updated_at": now,
+                "verified_at": verified_at or now,
+            }
+            data["installed"][safe_name] = entry
+            self.save(data)
 
     def record_uninstall(self, name: str) -> None:
-        data = self.load()
-        data["installed"].pop(name, None)
-        self.save(data)
+        with profile_lock():
+            data = self.load()
+            data["installed"].pop(name, None)
+            self.save(data)
 
     def get_installed(self, name: str) -> Optional[dict]:
         data = self.load()
-        return data["installed"].get(name)
+        entry = data["installed"].get(name)
+        return entry if isinstance(entry, dict) else None
 
     def list_installed(self) -> List[dict]:
         data = self.load()
         result = []
         for name, entry in data["installed"].items():
-            result.append({"name": name, **entry})
+            if isinstance(entry, dict):
+                result.append({"name": name, **entry})
         return result
 
 
@@ -3099,35 +3476,38 @@ class HubLockFile:
 class TapsManager:
     """Manages the taps.json file — custom GitHub repo sources."""
 
-    def __init__(self, path: Path = TAPS_FILE):
-        self.path = path
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path is not None else _taps_file()
 
     def load(self) -> List[dict]:
         if not self.path.exists():
             return []
         try:
-            data = json.loads(self.path.read_text())
-            return data.get("taps", [])
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            taps = data.get("taps", [])
+            return taps if isinstance(taps, list) else []
         except (json.JSONDecodeError, OSError):
             return []
 
     def save(self, taps: List[dict]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps({"taps": taps}, indent=2) + "\n")
+        with profile_lock():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(
+                self.path,
+                json.dumps({"taps": taps}, indent=2, ensure_ascii=False) + "\n",
+            )
 
     def add(self, repo: str, path: str = "skills/") -> bool:
-        """Add a tap. Returns False if already exists."""
         taps = self.load()
-        if any(t["repo"] == repo for t in taps):
+        if any(t.get("repo") == repo for t in taps):
             return False
         taps.append({"repo": repo, "path": path})
         self.save(taps)
         return True
 
     def remove(self, repo: str) -> bool:
-        """Remove a tap by repo name. Returns False if not found."""
         taps = self.load()
-        new_taps = [t for t in taps if t["repo"] != repo]
+        new_taps = [t for t in taps if t.get("repo") != repo]
         if len(new_taps) == len(taps):
             return False
         self.save(new_taps)
@@ -3138,23 +3518,72 @@ class TapsManager:
 
 
 # ---------------------------------------------------------------------------
-# Audit log
+# Audit log (structured JSONL)
 # ---------------------------------------------------------------------------
+
+def append_audit_event(
+    action: str,
+    skill_name: str = "",
+    *,
+    source: str = "",
+    tier: str = "",
+    result: str = "",
+    reason: str = "",
+    from_hash: str = "",
+    to_hash: str = "",
+    backup: str = "",
+    actor: str = "system",
+    url: str = "",
+    extra: Optional[Dict[str, Any]] = None,
+) -> dict:
+    """Append one structured event to the active profile's audit.jsonl."""
+    event: Dict[str, Any] = {
+        "schema_version": 1,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "action": _redact_audit_text(action, limit=64).lower(),
+        "skill": _redact_audit_text(skill_name, limit=128),
+        "source": _redact_audit_text(source, limit=128),
+        "url": _redact_audit_text(url, limit=512),
+        "tier": _redact_audit_text(tier, limit=32),
+        "result": _redact_audit_text(result, limit=64),
+        "reason": _redact_audit_text(reason, limit=256),
+        "from_hash": _redact_audit_text(from_hash, limit=128),
+        "to_hash": _redact_audit_text(to_hash, limit=128),
+        "backup": _redact_audit_text(backup, limit=256),
+        "actor": _redact_audit_text(actor, limit=128),
+    }
+    if extra:
+        clean_extra = _redact_audit_value(extra)
+        if isinstance(clean_extra, dict):
+            for key, val in clean_extra.items():
+                if key not in event:
+                    event[key] = val
+    line = json.dumps(event, ensure_ascii=False) + "\n"
+    try:
+        with profile_lock():
+            path = _audit_jsonl_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
+    except OSError as exc:
+        raise AuditError("audit_write_failed") from exc
+    return event
+
 
 def append_audit_log(action: str, skill_name: str, source: str,
                      trust_level: str, verdict: str, extra: str = "") -> None:
-    """Append a line to the audit log."""
-    AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    parts = [timestamp, action, skill_name, f"{source}:{trust_level}", verdict]
-    if extra:
-        parts.append(extra)
-    line = " ".join(parts) + "\n"
-    try:
-        with open(AUDIT_LOG, "a", encoding="utf-8") as f:
-            f.write(line)
-    except OSError as e:
-        logger.debug("Could not write audit log: %s", e)
+    """Backward-compatible wrapper writing a structured audit event."""
+    append_audit_event(
+        action,
+        skill_name,
+        source=source,
+        tier=resolve_source_tier(source or "", trust_level),
+        result=verdict,
+        reason=extra,
+        actor="legacy",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3162,41 +3591,290 @@ def append_audit_log(action: str, skill_name: str, source: str,
 # ---------------------------------------------------------------------------
 
 def ensure_hub_dirs() -> None:
-    """Create the .hub directory structure if it doesn't exist."""
-    HUB_DIR.mkdir(parents=True, exist_ok=True)
-    QUARANTINE_DIR.mkdir(exist_ok=True)
-    INDEX_CACHE_DIR.mkdir(exist_ok=True)
-    if not LOCK_FILE.exists():
-        LOCK_FILE.write_text('{"version": 1, "installed": {}}\n')
-    if not AUDIT_LOG.exists():
-        AUDIT_LOG.touch()
-    if not TAPS_FILE.exists():
-        TAPS_FILE.write_text('{"taps": []}\n')
+    """Create the .hub directory structure if it doesn't exist (dynamic profile)."""
+    hub = _hub_dir()
+    hub.mkdir(parents=True, exist_ok=True)
+    _quarantine_dir().mkdir(exist_ok=True)
+    _index_cache_dir().mkdir(exist_ok=True)
+    _staging_dir().mkdir(exist_ok=True)
+    _backups_dir().mkdir(exist_ok=True)
+    if not _lock_file().exists():
+        HubLockFile().save({"version": LOCK_SCHEMA_VERSION, "installed": {}})
+    if not _taps_file().exists():
+        _atomic_write_text(_taps_file(), '{"taps": []}\n')
+
+
+def _remove_tree(path: Path) -> None:
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def _is_skill_locked(skill_dir: Path) -> bool:
+    try:
+        from tools.skill_manager_tool import is_skill_locked
+        return bool(is_skill_locked(skill_dir))
+    except Exception:
+        lock_file = skill_dir / ".lock.json"
+        if not lock_file.is_file():
+            return False
+        try:
+            return bool(json.loads(lock_file.read_text(encoding="utf-8")).get("locked_by"))
+        except Exception:
+            return True
+
+
+def _skill_lock_tampered(skill_dir: Path) -> bool:
+    try:
+        from tools.skill_manager_tool import verify_skill_lock
+        err = verify_skill_lock(skill_dir)
+        return bool(err)
+    except Exception:
+        return False
+
+
+def _reject_install(reason: str, skill_name: str, source: str = "", tier: str = "",
+                    url: str = "", from_hash: str = "") -> None:
+    audit_note = ""
+    try:
+        append_audit_event(
+            "deny", skill_name, source=source, tier=tier, result="deny",
+            reason=reason, url=url, from_hash=from_hash,
+        )
+    except Exception as exc:
+        audit_note = "; audit_write_failed"
+        logger.error("Could not write deny audit event for %s (%s): %s", skill_name, reason, exc)
+    raise PermissionError(f"{reason}{audit_note}")
+
+
+def _skill_files(skill_dir: Path) -> List[str]:
+    files: List[str] = []
+    for f in sorted(skill_dir.rglob("*")):
+        if f.is_file():
+            files.append(f.relative_to(skill_dir).as_posix())
+    return files
 
 
 def quarantine_bundle(bundle: SkillBundle) -> Path:
-    """Write a skill bundle to the quarantine directory for scanning."""
-    ensure_hub_dirs()
-    skill_name = _validate_skill_name(bundle.name)
-    validated_files: List[Tuple[str, Union[str, bytes]]] = []
-    for rel_path, file_content in bundle.files.items():
-        safe_rel_path = _validate_bundle_rel_path(rel_path)
-        validated_files.append((safe_rel_path, file_content))
+    """Write a skill bundle to the current profile's quarantine directory."""
+    with profile_lock():
+        ensure_hub_dirs()
+        skill_name = _validate_skill_name(bundle.name)
+        validated_files: List[Tuple[str, Union[str, bytes]]] = []
+        for rel_path, file_content in bundle.files.items():
+            validated_files.append((_validate_bundle_rel_path(rel_path), file_content))
 
-    dest = QUARANTINE_DIR / skill_name
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
+        dest = _quarantine_dir() / skill_name
+        if dest.exists():
+            _remove_tree(dest)
+        dest.mkdir(parents=True)
+        for rel_path, file_content in validated_files:
+            file_dest = dest.joinpath(*rel_path.split("/"))
+            file_dest.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(file_content, bytes):
+                file_dest.write_bytes(file_content)
+            else:
+                file_dest.write_text(file_content, encoding="utf-8")
+        return dest
 
-    for rel_path, file_content in validated_files:
-        file_dest = dest.joinpath(*rel_path.split("/"))
-        file_dest.parent.mkdir(parents=True, exist_ok=True)
-        if isinstance(file_content, bytes):
-            file_dest.write_bytes(file_content)
-        else:
-            file_dest.write_text(file_content, encoding="utf-8")
 
-    return dest
+def _check_quarantine_links(root: Path) -> None:
+    root_resolved = root.resolve()
+    for entry in root.rglob("*"):
+        if _is_path_redirect(entry):
+            try:
+                rel = entry.relative_to(root_resolved)
+            except ValueError:
+                rel = entry
+            raise ValueError(f"Installed skill contains symlinks, which is not allowed: {rel}")
+
+
+def _validate_install_bundle(
+    quarantine_path: Path,
+    bundle: SkillBundle,
+    *,
+    expected_sha256: Optional[str],
+    explicit_external: bool,
+    force: bool,
+) -> Tuple[ScanResult, str, str]:
+    """Fail-closed source/tier/hash/scan validation before touching install dir."""
+    tier_info = external_tier_decision(
+        bundle.source, explicit_external=explicit_external,
+        declared_trust=getattr(bundle, "trust_level", None),
+    )
+    if tier_info.get("decision") == "block":
+        _reject_install("external_tier_blocked", bundle.name, bundle.source, tier_info.get("tier", "external"))
+
+    actual_full = _content_sha256(quarantine_path)
+    actual_legacy = _content_legacy_hash(quarantine_path)
+    try:
+        expected = _normalize_expected_hash(expected_sha256)
+    except ValueError as exc:
+        _reject_install("hash_invalid", bundle.name, bundle.source, tier_info.get("tier", ""), from_hash=str(expected_sha256 or ""))
+        raise
+    if not _hash_matches(expected, actual_full, actual_legacy):
+        _reject_install("hash_mismatch", bundle.name, bundle.source, tier_info.get("tier", ""), from_hash=actual_full)
+
+    try:
+        scan = scan_skill(
+            quarantine_path,
+            source=bundle.source,
+            explicit_external=explicit_external,
+        )
+    except Exception as exc:
+        logger.warning("Skill scan failed closed for %s: %s", bundle.name, exc)
+        _reject_install("scan_failed", bundle.name, bundle.source, tier_info.get("tier", ""))
+        raise
+    if not isinstance(scan, ScanResult) or scan.verdict not in {"safe", "caution", "dangerous"}:
+        _reject_install("scan_invalid", bundle.name, bundle.source, tier_info.get("tier", ""))
+    allowed, message = should_allow_install(scan, force=force, explicit_external=explicit_external)
+    if allowed is not True:
+        _reject_install(
+            f"scan_rejected: {message}", bundle.name, bundle.source,
+            tier_info.get("tier", ""), from_hash=actual_full,
+        )
+    return scan, actual_full, actual_legacy
+
+
+def _backup_root_for(skill_name: str) -> Path:
+    return _backups_dir() / _validate_skill_name(skill_name)
+
+
+def _create_backup(skill_name: str, install_dir: Path, install_rel: str) -> Optional[Path]:
+    if not install_dir.exists():
+        return None
+    backup_dir = _backup_root_for(skill_name) / (
+        f"{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    )
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    payload = backup_dir / "skill"
+    shutil.move(str(install_dir), str(payload))
+    meta = {
+        "skill": skill_name,
+        "install_path": install_rel,
+        "content_hash": _content_legacy_hash(payload),
+        "sha256": _content_sha256(payload),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _atomic_write_text(backup_dir / "backup.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    return backup_dir
+
+
+def _restore_backup_dir(backup_dir: Optional[Path], install_dir: Path) -> None:
+    if not backup_dir:
+        return
+    payload = backup_dir / "skill"
+    if not payload.exists():
+        return
+    if install_dir.exists():
+        _remove_tree(install_dir)
+    install_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(payload), str(install_dir))
+
+
+def _prune_backups(skill_name: str, keep: int = 3) -> None:
+    root = _backup_root_for(skill_name)
+    if not root.exists():
+        return
+    backups = sorted((d for d in root.iterdir() if d.is_dir()), key=lambda d: d.name)
+    for old in backups[:-keep] if keep > 0 else backups:
+        try:
+            _remove_tree(old)
+        except OSError:
+            logger.debug("Could not prune backup %s", old)
+    _prune_backups_quota()
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += (Path(root) / name).stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+def _backups_quota_bytes() -> int:
+    raw = os.environ.get("SKILLS_HUB_BACKUPS_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return 256 * 1024 * 1024
+
+
+def _prune_backups_quota(max_bytes: Optional[int] = None) -> int:
+    """Enforce a total size quota over `.hub/backups` (oldest backups first).
+
+    Returns the number of removed backup directories.  The newest backup of
+    every skill is always preserved (rollback safety), so the quota may not be
+    met when only protected backups remain; older backups are removed across
+    skills in (name, mtime) order.  Configurable via
+    ``SKILLS_HUB_BACKUPS_MAX_BYTES`` (default 256 MiB).
+    """
+    limit = max_bytes if max_bytes is not None else _backups_quota_bytes()
+    root = _backups_dir()
+    if limit <= 0 or not root.exists():
+        return 0
+    entries: list[tuple[str, float, Path, int]] = []
+    protected: set[Path] = set()
+    total = 0
+    try:
+        skill_dirs = [d for d in root.iterdir() if d.is_dir()]
+    except OSError:
+        return 0
+    for skill_dir in skill_dirs:
+        try:
+            backups = [d for d in skill_dir.iterdir() if d.is_dir()]
+        except OSError:
+            continue
+        backups.sort(key=lambda d: d.name)
+        if backups:
+            # Never delete a skill's most recent backup.
+            protected.add(backups[-1])
+        for backup in backups:
+            size = _dir_size_bytes(backup)
+            total += size
+            try:
+                mtime = backup.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            entries.append((backup.name, mtime, backup, size))
+    removed = 0
+    for _name, _mtime, backup, size in sorted(entries, key=lambda e: (e[0], e[1])):
+        if total <= limit:
+            break
+        if backup in protected:
+            continue
+        try:
+            _remove_tree(backup)
+            total -= size
+            removed += 1
+            logger.info("Pruned backup %s (%d bytes) to satisfy quota", backup, size)
+        except OSError:
+            logger.debug("Could not prune quota backup %s", backup)
+    return removed
+
+
+def _write_provenance(install_dir: Path, bundle: SkillBundle, tier: str) -> None:
+    prov = {
+        "schema_version": 1,
+        "source": _redact_audit_text(getattr(bundle, "source", "") or "", limit=128),
+        "tier": _redact_audit_text(tier or getattr(bundle, "trust_level", "") or "community", limit=32),
+        "identifier": _redact_audit_text(getattr(bundle, "identifier", "") or "", limit=256),
+        "recorded_at": int(time.time()),
+    }
+    _atomic_write_text(
+        install_dir / ".provenance.json",
+        json.dumps(prov, ensure_ascii=False),
+    )
 
 
 def install_from_quarantine(
@@ -3204,122 +3882,411 @@ def install_from_quarantine(
     skill_name: str,
     category: str,
     bundle: SkillBundle,
-    scan_result: ScanResult,
+    scan_result: Optional[ScanResult] = None,
+    *,
+    expected_sha256: Optional[str] = None,
+    explicit_external: bool = False,
+    force: bool = False,
+    url: str = "",
 ) -> Path:
-    """Move a scanned skill from quarantine into the skills directory."""
+    """Install/update a skill from quarantine with snapshot validation and rollback.
+
+    The quarantine tree is first copied into a private staging snapshot; hash,
+    bundle-match, tier and scan validation all run on that snapshot, which is
+    then moved into place without a second copy (no scan/copy TOCTOU window).
+    """
+    _ = scan_result  # kept for API compatibility; installation always rescans the snapshot.
     safe_skill_name = _validate_skill_name(skill_name)
     safe_category = _validate_install_parent_path(category) if category else ""
-    quarantine_resolved = quarantine_path.resolve()
-    quarantine_root = QUARANTINE_DIR.resolve()
-    if not quarantine_resolved.is_relative_to(quarantine_root):
-        raise ValueError(f"Unsafe quarantine path: {quarantine_path}")
+    quarantine_path = Path(quarantine_path)
 
-    if safe_category:
-        install_rel_path = f"{safe_category}/{safe_skill_name}"
-    else:
-        install_rel_path = safe_skill_name
+    with profile_lock():
+        ensure_hub_dirs()
+        quarantine_resolved = quarantine_path.resolve()
+        quarantine_root = _quarantine_dir().resolve()
+        if not quarantine_resolved.is_relative_to(quarantine_root):
+            raise ValueError(f"Unsafe quarantine path: {quarantine_path}")
+        if not quarantine_path.is_dir():
+            raise ValueError("quarantine path missing")
 
-    # Resolve via the same lock-path validator the uninstaller uses. Catches
-    # symlink-in-skills-tree redirects at install time so the lock entry's
-    # path can never refer to a redirected target.
-    install_dir = _resolve_lock_install_path(install_rel_path, safe_skill_name)
+        if safe_category:
+            install_rel_path = f"{safe_category}/{safe_skill_name}"
+        else:
+            install_rel_path = safe_skill_name
+        install_dir = _resolve_lock_install_path(install_rel_path, safe_skill_name)
 
-    if install_dir.exists():
-        shutil.rmtree(install_dir)
-
-    # Warn (but don't block) if SKILL.md is very large
-    skill_md = quarantine_path / "SKILL.md"
-    if skill_md.exists():
+        lock = HubLockFile()
         try:
-            skill_size = skill_md.stat().st_size
-            if skill_size > 100_000:
-                logger.warning(
-                    "Skill '%s' has a large SKILL.md (%s chars). "
-                    "Large skills consume significant context when loaded. "
-                    "Consider asking the author to split it into smaller files.",
-                    safe_skill_name,
-                    f"{skill_size:,}",
+            data = lock.load()
+        except LockFileError as exc:
+            raise LockFileError("lock_invalid") from exc
+        existing_entry = data["installed"].get(safe_skill_name)
+        existing_entry = existing_entry if isinstance(existing_entry, dict) else None
+        action = "UPDATE" if existing_entry else "INSTALL"
+        old_from_hash = str((existing_entry or {}).get("sha256") or (existing_entry or {}).get("content_hash") or "")
+
+        lock_path = lock.path
+        old_lock_existed = lock_path.exists()
+        old_lock_text = lock_path.read_text(encoding="utf-8") if old_lock_existed else None
+
+        if install_dir.exists() and _is_skill_locked(install_dir):
+            _reject_install("skill_locked", safe_skill_name, bundle.source, resolve_source_tier(bundle.source), url=url)
+        if _skill_lock_tampered(install_dir):
+            _reject_install("lock_tampered", safe_skill_name, bundle.source, resolve_source_tier(bundle.source), url=url)
+
+        _check_quarantine_links(quarantine_path)
+
+        stage_dir = _staging_dir() / f"{safe_skill_name}-{uuid.uuid4().hex}"
+        try:
+            shutil.copytree(quarantine_path, stage_dir)
+            _check_quarantine_links(stage_dir)
+            stage_full = _content_sha256(stage_dir)
+            bundle_full = _bundle_sha256(bundle)
+            if stage_full != bundle_full:
+                _reject_install(
+                    "bundle_mismatch", safe_skill_name, bundle.source,
+                    resolve_source_tier(bundle.source), url=url, from_hash=stage_full,
                 )
-        except OSError:
-            pass
+            expected_for_scan = expected_sha256 if expected_sha256 is not None else bundle_full
+            scan, actual_full, actual_legacy = _validate_install_bundle(
+                stage_dir,
+                bundle,
+                expected_sha256=expected_for_scan,
+                explicit_external=explicit_external,
+                force=force,
+            )
+        except Exception:
+            if stage_dir.exists():
+                _remove_tree(stage_dir)
+            raise
 
-    # Reject symlinks inside the quarantined skill before moving it.
-    # A malicious skill bundle could include a symlink pointing outside the
-    # skills tree; its target contents would then be copied into skills/ and
-    # leaked to the agent on the next skill_view call.
-    for entry in quarantine_path.rglob("*"):
-        if not _is_path_redirect(entry):
-            continue
+        tier = resolve_source_tier(bundle.source, getattr(bundle, "trust_level", None))
+        backup_dir: Optional[Path] = None
+        install_touched = False
         try:
-            rel = entry.relative_to(quarantine_resolved)
-        except ValueError:
-            rel = entry
-        raise ValueError(
-            f"Installed skill contains symlinks, which is not allowed: {rel}"
-        )
+            backup_dir = _create_backup(safe_skill_name, install_dir, install_rel_path)
+            install_touched = True
+            install_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(stage_dir), str(install_dir))
+            _write_provenance(install_dir, bundle, tier)
+            files = _skill_files(install_dir)
+            sha = _content_sha256(install_dir)
+            legacy = _content_legacy_hash(install_dir)
+            metadata = dict(bundle.metadata or {})
+            bundle_url = url or str(metadata.get("url") or "")
+            lock.record_install(
+                name=safe_skill_name,
+                source=bundle.source,
+                identifier=bundle.identifier,
+                trust_level=bundle.trust_level,
+                scan_verdict=scan.verdict,
+                skill_hash=legacy,
+                install_path=install_rel_path,
+                files=files,
+                metadata=metadata,
+                url=bundle_url,
+                tier=tier,
+                sha256=sha,
+            )
+            append_audit_event(
+                action,
+                safe_skill_name,
+                source=bundle.source,
+                tier=tier,
+                result="allow",
+                reason=f"scan_verdict={scan.verdict}",
+                from_hash=old_from_hash,
+                to_hash=sha,
+                backup=str(backup_dir.relative_to(_hub_dir())) if backup_dir else "",
+                url=bundle_url,
+            )
+        except Exception:
+            # Full rollback: restore old skill directory and old lock file.
+            try:
+                if install_touched and install_dir.exists():
+                    _remove_tree(install_dir)
+                if install_touched and backup_dir is not None:
+                    _restore_backup_dir(backup_dir, install_dir)
+                    if backup_dir.exists():
+                        _remove_tree(backup_dir)
+                if old_lock_existed and old_lock_text is not None:
+                    _atomic_write_text(lock_path, old_lock_text)
+                elif not old_lock_existed and lock_path.exists():
+                    lock_path.unlink()
+            except Exception:
+                logger.exception("Rollback failed for skill %s", safe_skill_name)
+            if stage_dir.exists():
+                _remove_tree(stage_dir)
+            raise
 
-    install_dir.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(quarantine_path), str(install_dir))
+        if stage_dir.exists():
+            _remove_tree(stage_dir)
+        if quarantine_path.exists():
+            _remove_tree(quarantine_path)
+        _prune_backups(safe_skill_name)
+        return install_dir
 
-    # Record in lock file
+
+def update_skill_from_quarantine(
+    skill_name: str,
+    quarantine_path: Path,
+    *,
+    bundle: Optional[SkillBundle] = None,
+    scan_result: Optional[ScanResult] = None,
+    expected_sha256: Optional[str] = None,
+    explicit_external: bool = False,
+    force: bool = False,
+    url: str = "",
+) -> Path:
+    """Apply an update to an installed hub skill with backup/rollback semantics."""
+    safe_skill_name = _validate_skill_name(skill_name)
     lock = HubLockFile()
-    lock.record_install(
-        name=safe_skill_name,
-        source=bundle.source,
-        identifier=bundle.identifier,
-        trust_level=bundle.trust_level,
-        scan_verdict=scan_result.verdict,
-        skill_hash=content_hash(install_dir),
-        install_path=str(install_dir.relative_to(SKILLS_DIR)),
-        files=list(bundle.files.keys()),
-        metadata=bundle.metadata,
+    entry = lock.get_installed(safe_skill_name)
+    if not entry:
+        raise ValueError(f"'{safe_skill_name}' is not an installed hub skill")
+    install_rel = _normalize_lock_install_path(entry.get("install_path", ""), safe_skill_name)
+    pure = PurePosixPath(install_rel)
+    category = str(pure.parent) if str(pure.parent) != "." else ""
+    if bundle is None:
+        qpath = Path(quarantine_path)
+        if not qpath.is_dir():
+            raise ValueError("quarantine path missing")
+        _check_quarantine_links(qpath)
+        files: Dict[str, Union[str, bytes]] = {}
+        for f in sorted(qpath.rglob("*")):
+            if f.is_file():
+                rel = f.relative_to(qpath).as_posix()
+                try:
+                    files[rel] = f.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    files[rel] = f.read_bytes()
+        bundle = SkillBundle(
+            name=safe_skill_name,
+            files=files,
+            source=entry.get("source", "community"),
+            identifier=entry.get("identifier", ""),
+            trust_level=entry.get("trust_level", "community"),
+            metadata=dict(entry.get("metadata") or {}),
+        )
+    return install_from_quarantine(
+        Path(quarantine_path),
+        safe_skill_name,
+        category,
+        bundle,
+        scan_result,
+        expected_sha256=expected_sha256,
+        explicit_external=explicit_external,
+        force=force,
+        url=url or str(entry.get("url") or ""),
     )
 
-    append_audit_log(
-        "INSTALL", safe_skill_name, bundle.source,
-        bundle.trust_level, scan_result.verdict,
-        content_hash(install_dir),
-    )
 
-    return install_dir
+def update_skill(*args, **kwargs) -> Path:
+    """Alias for update_skill_from_quarantine (approved Stage C API)."""
+    return update_skill_from_quarantine(*args, **kwargs)
+
+
+def _verify_backup_payload(backup_dir: Path, skill_name: str, install_rel: str) -> Tuple[Path, dict]:
+    meta_path = backup_dir / "backup.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("backup_meta_invalid") from exc
+    if not isinstance(meta, dict):
+        raise ValueError("backup_meta_invalid")
+    if meta.get("skill") != skill_name:
+        raise ValueError("backup_skill_mismatch")
+    meta_rel = _normalize_lock_install_path(str(meta.get("install_path") or ""), skill_name)
+    if meta_rel != install_rel:
+        raise ValueError("backup_path_mismatch")
+    payload = backup_dir / "skill"
+    if not payload.is_dir():
+        raise ValueError("backup_payload_missing")
+    actual_sha = _content_sha256(payload)
+    actual_legacy = _content_legacy_hash(payload)
+    meta_sha = str(meta.get("sha256") or "").lower()
+    meta_legacy = str(meta.get("content_hash") or "")
+    if not meta_sha and not meta_legacy:
+        raise ValueError("backup_meta_incomplete")
+    if meta_sha and meta_sha != actual_sha:
+        raise ValueError("backup_tampered")
+    if meta_legacy and meta_legacy != actual_legacy:
+        raise ValueError("backup_tampered")
+    return payload, meta
+
+
+def rollback_skill(skill_name: str, backup_id: Optional[str] = None) -> Path:
+    """Rollback an installed skill to a previous backup (default: latest)."""
+    safe_skill_name = _validate_skill_name(skill_name)
+    with profile_lock():
+        ensure_hub_dirs()
+        lock = HubLockFile()
+        data = lock.load()
+        entry = data["installed"].get(safe_skill_name)
+        if not isinstance(entry, dict):
+            raise ValueError(f"'{safe_skill_name}' is not an installed hub skill")
+        install_rel = _normalize_lock_install_path(entry.get("install_path", ""), safe_skill_name)
+        install_dir = _resolve_lock_install_path(install_rel, safe_skill_name)
+        if install_dir.exists() and _is_skill_locked(install_dir):
+            _reject_install("skill_locked", safe_skill_name, entry.get("source", ""), entry.get("tier", ""))
+
+        root = _backup_root_for(safe_skill_name)
+        backups = sorted((d for d in root.iterdir() if d.is_dir()), key=lambda d: d.name) if root.exists() else []
+        if not backups:
+            raise FileNotFoundError(f"No backup available for '{safe_skill_name}'")
+        if backup_id:
+            selected = [b for b in backups if b.name == backup_id or str(b) == backup_id]
+            if not selected:
+                raise ValueError("backup_not_found")
+            backup_dir = selected[-1]
+        else:
+            backup_dir = backups[-1]
+        if not backup_dir.resolve().is_relative_to(_backups_dir().resolve()):
+            raise ValueError("unsafe_backup_path")
+        if not (backup_dir / "skill").is_dir():
+            raise ValueError("backup_payload_missing")
+        try:
+            payload, backup_meta = _verify_backup_payload(backup_dir, safe_skill_name, install_rel)
+        except ValueError as exc:
+            try:
+                append_audit_event("deny", safe_skill_name, source=entry.get("source", ""),
+                                   tier=entry.get("tier", ""), result="deny",
+                                   reason=str(exc), backup=str(backup_dir.relative_to(_hub_dir())))
+            except Exception:
+                logger.error("Audit write failed for backup tamper deny: %s", exc)
+            raise PermissionError(f"backup_rejected: {exc}") from exc
+
+        explicit_external = entry.get("tier") == "external" or resolve_source_tier(entry.get("source", "")) == "external"
+        try:
+            tier_info = external_tier_decision(
+                entry.get("source", ""), explicit_external=explicit_external,
+                declared_trust=entry.get("trust_level"),
+            )
+            if tier_info.get("decision") == "block":
+                _reject_install("backup_scan_rejected", safe_skill_name, entry.get("source", ""), tier_info.get("tier", ""))
+            scan = scan_skill(payload, source=entry.get("source", ""), explicit_external=explicit_external)
+            if not isinstance(scan, ScanResult) or scan.verdict not in {"safe", "caution", "dangerous"}:
+                _reject_install("backup_scan_invalid", safe_skill_name, entry.get("source", ""), entry.get("tier", ""))
+            allowed, message = should_allow_install(scan, explicit_external=explicit_external)
+            if allowed is not True:
+                _reject_install(f"backup_scan_rejected: {message}", safe_skill_name, entry.get("source", ""), entry.get("tier", ""))
+        except PermissionError:
+            raise
+        except Exception as exc:
+            logger.warning("Backup scan failed closed for %s: %s", safe_skill_name, exc)
+            _reject_install("backup_scan_failed", safe_skill_name, entry.get("source", ""), entry.get("tier", ""))
+
+        old_lock_existed = lock.path.exists()
+        old_lock_text = lock.path.read_text(encoding="utf-8") if old_lock_existed else None
+        stage_dir = _staging_dir() / f"{safe_skill_name}-rollback-{uuid.uuid4().hex}"
+        current_backup: Optional[Path] = None
+        old_sha = str(entry.get("sha256") or entry.get("content_hash") or "")
+        try:
+            shutil.copytree(payload, stage_dir)
+            expected_sha = str(backup_meta.get("sha256") or "").lower()
+            if expected_sha and _content_sha256(stage_dir) != expected_sha:
+                raise ValueError("backup_tampered")
+            current_backup = _create_backup(safe_skill_name, install_dir, install_rel)
+            shutil.move(str(stage_dir), str(install_dir))
+            sha = _content_sha256(install_dir)
+            legacy = _content_legacy_hash(install_dir)
+            lock.record_install(
+                name=safe_skill_name,
+                source=entry.get("source", ""),
+                identifier=entry.get("identifier", ""),
+                trust_level=entry.get("trust_level", ""),
+                scan_verdict=scan.verdict,
+                skill_hash=legacy,
+                install_path=install_rel,
+                files=_skill_files(install_dir),
+                metadata=entry.get("metadata") or {},
+                url=entry.get("url", ""),
+                tier=entry.get("tier") or resolve_source_tier(entry.get("source", "")),
+                sha256=sha,
+                installed_at=entry.get("installed_at"),
+            )
+            append_audit_event(
+                "ROLLBACK", safe_skill_name, source=entry.get("source", ""),
+                tier=entry.get("tier", ""), result="allow", reason=f"backup={backup_dir.name}",
+                from_hash=old_sha, to_hash=sha,
+                backup=str(backup_dir.relative_to(_hub_dir())), url=entry.get("url", ""),
+            )
+        except Exception:
+            try:
+                if install_dir.exists():
+                    _remove_tree(install_dir)
+                if current_backup is not None:
+                    _restore_backup_dir(current_backup, install_dir)
+                    if current_backup.exists():
+                        _remove_tree(current_backup)
+                if old_lock_existed and old_lock_text is not None:
+                    _atomic_write_text(lock.path, old_lock_text)
+            except Exception:
+                logger.exception("Rollback failed for skill %s", safe_skill_name)
+            if stage_dir.exists():
+                _remove_tree(stage_dir)
+            raise
+        if stage_dir.exists():
+            _remove_tree(stage_dir)
+        _prune_backups(safe_skill_name)
+        return install_dir
 
 
 def uninstall_skill(skill_name: str) -> Tuple[bool, str]:
-    """Remove a hub-installed skill. Refuses to remove builtins."""
-    lock = HubLockFile()
-    entry = lock.get_installed(skill_name)
-    if not entry:
-        return False, f"'{skill_name}' is not a hub-installed skill (may be a builtin)"
+    """Remove a hub-installed skill (locked skills refused; audit + rollback on failure)."""
+    with profile_lock():
+        lock = HubLockFile()
+        try:
+            data = lock.load()
+        except LockFileError as exc:
+            return False, f"Refusing to uninstall '{skill_name}': {exc}"
+        entry = data["installed"].get(skill_name)
+        if not entry:
+            return False, f"'{skill_name}' is not a hub-installed skill (may be a builtin)"
+        try:
+            install_path = _resolve_lock_install_path(entry.get("install_path", ""), skill_name)
+        except ValueError as exc:
+            return False, f"Refusing to uninstall '{skill_name}': {exc}"
+        if install_path.exists() and _is_skill_locked(install_path):
+            try:
+                append_audit_event("deny", skill_name, source=entry.get("source", ""), tier=entry.get("tier", ""),
+                                   result="deny", reason="skill_locked")
+            except Exception:
+                pass
+            return False, f"Refusing to uninstall '{skill_name}': skill is locked (.lock.json)"
 
-    # Validate the lock entry's install_path against the skill name. This is
-    # the destructive boundary — anything that falls through to the rmtree
-    # below MUST be inside SKILLS_DIR and MUST NOT be SKILLS_DIR itself
-    # (an empty/"."/"/" install_path would otherwise wipe the entire tree).
-    # _resolve_lock_install_path enforces a relative path ending in
-    # <skill_name>, rejects absolute/traversal paths, and walks the path
-    # component-by-component refusing symlink/junction redirects.
-    try:
-        install_path = _resolve_lock_install_path(
-            entry.get("install_path", ""), skill_name
-        )
-    except ValueError as exc:
-        return False, f"Refusing to uninstall '{skill_name}': {exc}"
-
-    if install_path.exists():
-        shutil.rmtree(install_path)
-
-    lock.record_uninstall(skill_name)
-    append_audit_log("UNINSTALL", skill_name, entry["source"], entry["trust_level"], "n/a", "user_request")
-
-    return True, f"Uninstalled '{skill_name}' from {entry['install_path']}"
+        old_lock_existed = lock.path.exists()
+        old_lock_text = lock.path.read_text(encoding="utf-8") if old_lock_existed else None
+        temp_backup: Optional[Path] = None
+        try:
+            if install_path.exists():
+                temp_backup = _staging_dir() / f"{skill_name}-uninstall-{uuid.uuid4().hex}"
+                temp_backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(install_path), str(temp_backup))
+            lock.record_uninstall(skill_name)
+            append_audit_event("uninstall", skill_name, source=entry.get("source", ""),
+                               tier=entry.get("tier", ""), result="allow", reason="user_request")
+        except Exception:
+            try:
+                if temp_backup is not None and temp_backup.exists():
+                    if install_path.exists():
+                        _remove_tree(install_path)
+                    install_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(temp_backup), str(install_path))
+                if old_lock_existed and old_lock_text is not None:
+                    _atomic_write_text(lock.path, old_lock_text)
+            except Exception:
+                logger.exception("Uninstall rollback failed for %s", skill_name)
+            raise
+        if temp_backup is not None and temp_backup.exists():
+            _remove_tree(temp_backup)
+        return True, f"Uninstalled '{skill_name}' from {entry['install_path']}"
 
 
 def bundle_content_hash(bundle: SkillBundle) -> str:
-    """Compute a deterministic hash for an in-memory skill bundle."""
+    """Compute legacy deterministic hash for an in-memory skill bundle."""
     h = hashlib.sha256()
     for rel_path in sorted(bundle.files):
-        # Include the path so swapping file contents between two paths
-        # changes the hash (avoids filename-swap evading update detection).
         h.update(rel_path.encode("utf-8"))
         h.update(b"\x00")
         content = bundle.files[rel_path]
@@ -3330,12 +4297,283 @@ def bundle_content_hash(bundle: SkillBundle) -> str:
     return f"sha256:{h.hexdigest()[:16]}"
 
 
+def bundle_sha256(bundle: SkillBundle) -> str:
+    """Compute full 64-hex SHA-256 for an in-memory skill bundle."""
+    return _bundle_sha256(bundle)
+
+
 def _source_matches(source: SkillSource, source_name: str) -> bool:
     aliases = {
         "skills.sh": "skills-sh",
     }
     normalized = aliases.get(source_name, source_name)
     return source.source_id() == normalized
+
+
+def _inspect_hub_entry(name: str, entry: dict, *, include_provenance: bool = True) -> dict:
+    errors: List[str] = []
+    install_rel = entry.get("install_path", "")
+    install_dir: Optional[Path] = None
+    try:
+        install_dir = _resolve_lock_install_path(install_rel, name)
+    except Exception:
+        errors.append("unsafe_path")
+
+    status = "ok"
+    actual_full = ""
+    actual_legacy = ""
+    locked = False
+    lock_tampered = False
+    provenance_status = "missing"
+    provenance = None
+    exists = bool(install_dir and install_dir.exists())
+    if install_dir is not None and not errors:
+        if not exists:
+            errors.append("missing")
+        else:
+            actual_full = _content_sha256(install_dir)
+            actual_legacy = _content_legacy_hash(install_dir)
+            expected_sha = str(entry.get("sha256") or "").lower()
+            expected_legacy = str(entry.get("content_hash") or "")
+            if expected_sha:
+                if expected_sha != actual_full:
+                    errors.append("hash_mismatch")
+            elif expected_legacy and expected_legacy != actual_legacy:
+                errors.append("hash_mismatch")
+            expected_tier = entry.get("tier")
+            actual_tier = resolve_source_tier(entry.get("source", ""), entry.get("trust_level"))
+            if expected_tier and expected_tier != actual_tier:
+                errors.append("tier_mismatch")
+            if include_provenance:
+                prov_path = install_dir / ".provenance.json"
+                if prov_path.is_file():
+                    try:
+                        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+                        provenance = prov if isinstance(prov, dict) else None
+                    except (OSError, json.JSONDecodeError):
+                        provenance = None
+                    if not isinstance(provenance, dict):
+                        provenance_status = "invalid"
+                        errors.append("provenance_mismatch")
+                    else:
+                        prov_source = provenance.get("source", "")
+                        prov_tier = provenance.get("tier", "")
+                        if (prov_source and entry.get("source") and prov_source != entry.get("source")) or (
+                            prov_tier and entry.get("tier") and prov_tier != entry.get("tier")
+                        ):
+                            provenance_status = "mismatch"
+                            errors.append("provenance_mismatch")
+                        else:
+                            provenance_status = "ok"
+                        provenance = _sanitize_provenance(provenance)
+                else:
+                    provenance_status = "missing"
+                    if entry.get("sha256") or entry.get("tier") or entry.get("verified_at"):
+                        errors.append("provenance_mismatch")
+            locked = _is_skill_locked(install_dir)
+            lock_tampered = _skill_lock_tampered(install_dir)
+            if lock_tampered:
+                errors.append("lock_tampered")
+
+    if errors:
+        status = errors[0]
+    return {
+        "name": name,
+        "status": status,
+        "errors": errors,
+        "source": entry.get("source", ""),
+        "url": entry.get("url", ""),
+        "tier": entry.get("tier") or resolve_source_tier(entry.get("source", ""), entry.get("trust_level")),
+        "trust_level": entry.get("trust_level", ""),
+        "scan_verdict": entry.get("scan_verdict", ""),
+        "identifier": entry.get("identifier", ""),
+        "content_hash": entry.get("content_hash", ""),
+        "sha256": entry.get("sha256", ""),
+        "actual_hash": actual_legacy,
+        "actual_sha256": actual_full,
+        "files": entry.get("files", []),
+        "installed_at": entry.get("installed_at", ""),
+        "updated_at": entry.get("updated_at", ""),
+        "verified_at": entry.get("verified_at", ""),
+        "install_path": install_rel,
+        "locked": locked,
+        "lock_tampered": lock_tampered,
+        "provenance_status": provenance_status,
+        "provenance": _sanitize_provenance(provenance),
+    }
+
+
+VERIFY_MAX_RETRIES = 2
+VERIFY_RETRY_DELAY = 0.05
+
+
+def _path_fingerprint(path: Path):
+    """Read-only stat fingerprint used to detect concurrent replacements."""
+    try:
+        st = path.stat()
+        return (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0))
+    except OSError:
+        return None
+
+
+def _verify_hub_skills_once(lock: HubLockFile, skill_names: Optional[List[str]]) -> dict:
+    try:
+        data = lock.load()
+    except LockFileError as exc:
+        return {
+            "ok": False,
+            "status": "lock_invalid",
+            "items": [],
+            "errors": ["lock_invalid"],
+            "detail": str(exc),
+        }
+    entries = data["installed"]
+    names = list(entries.keys())
+    if skill_names is not None:
+        wanted = set(skill_names)
+        names = [n for n in names if n in wanted]
+    items = [_inspect_hub_entry(name, entries[name]) for name in sorted(names)]
+    ok = all(item["status"] == "ok" for item in items)
+    return {
+        "ok": ok,
+        "status": "ok" if ok else "drift",
+        "items": items,
+        "errors": [f"{it['name']}:{it['status']}" for it in items if it["status"] != "ok"],
+        "summary": {
+            "total": len(items),
+            "ok": sum(1 for it in items if it["status"] == "ok"),
+            "failed": sum(1 for it in items if it["status"] != "ok"),
+        },
+    }
+
+
+def verify_hub_skills(
+    skill_names: Optional[List[str]] = None,
+    *,
+    max_retries: int = VERIFY_MAX_RETRIES,
+    retry_delay: float = VERIFY_RETRY_DELAY,
+) -> dict:
+    """Read-only hub integrity verification (no network, no disk writes).
+
+    Transient drift during concurrent install/update is retried with a
+    read-only lock-file fingerprint check; if the lock keeps changing across
+    attempts, returns status ``concurrent_modification`` instead of a
+    misleading tamper classification.
+    """
+    lock = HubLockFile()
+    max_retries = max(0, int(max_retries))
+    attempts = 0
+    last_result = None
+    last_changed = False
+    for attempt in range(max_retries + 1):
+        attempts = attempt + 1
+        fp_before = _path_fingerprint(lock.path)
+        result = _verify_hub_skills_once(lock, skill_names)
+        fp_after = _path_fingerprint(lock.path)
+        changed = fp_before != fp_after
+        last_result = result
+        last_changed = changed
+        if result.get("ok") and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if result.get("status") == "lock_invalid" and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if attempt < max_retries:
+            time.sleep(max(0.0, retry_delay))
+    result = dict(last_result or {})
+    result["attempts"] = attempts
+    if last_changed:
+        result["ok"] = False
+        result["status"] = "concurrent_modification"
+        result["concurrent_modification"] = True
+        errors = list(result.get("errors") or [])
+        if "concurrent_modification" not in errors:
+            errors.append("concurrent_modification")
+        result["errors"] = errors
+    else:
+        result["concurrent_modification"] = False
+    return result
+
+
+def _hub_status_report_once(lock: HubLockFile, include_provenance: bool) -> dict:
+    try:
+        data = lock.load()
+    except LockFileError as exc:
+        return {
+            "ok": False,
+            "lock_invalid": True,
+            "lock_version": None,
+            "items": [],
+            "errors": ["lock_invalid"],
+            "detail": str(exc),
+        }
+    items = [
+        _inspect_hub_entry(name, entry, include_provenance=include_provenance)
+        for name, entry in sorted(data["installed"].items()) if isinstance(entry, dict)
+    ]
+    return {
+        "ok": True,
+        "lock_invalid": False,
+        "lock_version": data.get("version", 1),
+        "items": items,
+        "errors": [],
+    }
+
+
+def hub_status_report(
+    include_provenance: bool = True,
+    *,
+    max_retries: int = VERIFY_MAX_RETRIES,
+    retry_delay: float = VERIFY_RETRY_DELAY,
+) -> dict:
+    """Read-only hub status/provenance/locked listing with transient-drift retry."""
+    lock = HubLockFile()
+    max_retries = max(0, int(max_retries))
+    attempts = 0
+    last_result = None
+    last_changed = False
+    for attempt in range(max_retries + 1):
+        attempts = attempt + 1
+        fp_before = _path_fingerprint(lock.path)
+        result = _hub_status_report_once(lock, include_provenance)
+        fp_after = _path_fingerprint(lock.path)
+        changed = fp_before != fp_after
+        items_dirty = any(
+            isinstance(it, dict) and it.get("status") != "ok"
+            for it in (result.get("items") or [])
+        )
+        last_result = result
+        last_changed = changed
+        if not changed and not items_dirty:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if result.get("lock_invalid") and not changed:
+            result["attempts"] = attempts
+            result["concurrent_modification"] = False
+            return result
+        if attempt < max_retries:
+            time.sleep(max(0.0, retry_delay))
+    result = dict(last_result or {})
+    result["attempts"] = attempts
+    if last_changed:
+        result["ok"] = False
+        result["status"] = "concurrent_modification"
+        result["concurrent_modification"] = True
+        errors = list(result.get("errors") or [])
+        if "concurrent_modification" not in errors:
+            errors.append("concurrent_modification")
+        result["errors"] = errors
+    else:
+        result["concurrent_modification"] = False
+    return result
+
+
+def list_hub_skills(include_provenance: bool = True) -> List[dict]:
+    return hub_status_report(include_provenance=include_provenance)["items"]
 
 
 def check_for_skill_updates(
@@ -3345,9 +4583,12 @@ def check_for_skill_updates(
     sources: Optional[List[SkillSource]] = None,
     auth: Optional[GitHubAuth] = None,
 ) -> List[dict]:
-    """Check installed hub skills for upstream changes."""
+    """Check installed hub skills for upstream changes (explicit network probe)."""
     lock = lock or HubLockFile()
-    installed = lock.list_installed()
+    try:
+        installed = lock.list_installed()
+    except LockFileError:
+        return []
     if name:
         installed = [entry for entry in installed if entry.get("name") == name]
 
@@ -3358,7 +4599,7 @@ def check_for_skill_updates(
     for entry in installed:
         identifier = entry.get("identifier", "")
         source_name = entry.get("source", "")
-        candidate_sources = [src for src in sources if _source_matches(src, source_name)] or sources
+        candidate_sources = [src for src in sources if _source_matches(src, source_name)]
 
         bundle = None
         for src in candidate_sources:
@@ -3379,8 +4620,13 @@ def check_for_skill_updates(
             continue
 
         current_hash = entry.get("content_hash", "")
+        current_full = str(entry.get("sha256") or "")
         latest_hash = bundle_content_hash(bundle)
-        status = "up_to_date" if current_hash == latest_hash else "update_available"
+        latest_full = _bundle_sha256(bundle)
+        if current_full:
+            status = "up_to_date" if current_full == latest_full else "update_available"
+        else:
+            status = "up_to_date" if current_hash == latest_hash else "update_available"
         results.append({
             "name": entry.get("name", ""),
             "identifier": identifier,
@@ -3388,6 +4634,8 @@ def check_for_skill_updates(
             "status": status,
             "current_hash": current_hash,
             "latest_hash": latest_hash,
+            "current_sha256": current_full,
+            "latest_sha256": latest_full,
             "bundle": bundle,
         })
 
@@ -3399,7 +4647,10 @@ def check_for_skill_updates(
 # ---------------------------------------------------------------------------
 
 intellect_INDEX_URL = "https://ai.wust.edu.cn/docs/api/skills-index.json"
-intellect_INDEX_CACHE_FILE = INDEX_CACHE_DIR / "intellect-index.json"
+
+
+def _intellect_index_cache_file() -> Path:
+    return _index_cache_dir() / "intellect-index.json"
 intellect_INDEX_TTL = 6 * 3600  # 6 hours
 
 
@@ -3411,22 +4662,23 @@ def _load_intellect_index() -> Optional[dict]:
     downloads within a session.
     """
     # Check local cache
-    if intellect_INDEX_CACHE_FILE.exists():
+    if _intellect_index_cache_file().exists():
         try:
-            age = time.time() - intellect_INDEX_CACHE_FILE.stat().st_mtime
+            age = time.time() - _intellect_index_cache_file().stat().st_mtime
             if age < intellect_INDEX_TTL:
-                return json.loads(intellect_INDEX_CACHE_FILE.read_text())
+                return json.loads(_intellect_index_cache_file().read_text())
         except (OSError, json.JSONDecodeError):
             pass
 
-    # Fetch from docs site
+    # Fetch from docs site (SSRF-guarded client; never raw httpx.get)
     try:
-        resp = httpx.get(intellect_INDEX_URL, timeout=15, follow_redirects=True)
-        if resp.status_code != 200:
-            logger.debug("Intellect index fetch returned %d", resp.status_code)
+        resp = _guarded_http_get(intellect_INDEX_URL, timeout=15, follow_redirects=True)
+        if resp is None or resp.status_code != 200:
+            if resp is not None:
+                logger.debug("Intellect index fetch returned %d", resp.status_code)
             return _load_stale_index_cache()
         data = resp.json()
-    except (httpx.HTTPError, json.JSONDecodeError) as e:
+    except (httpx.HTTPError, json.JSONDecodeError, ValueError) as e:
         logger.debug("Intellect index fetch failed: %s", e)
         return _load_stale_index_cache()
 
@@ -3436,8 +4688,7 @@ def _load_intellect_index() -> Optional[dict]:
 
     # Cache locally
     try:
-        intellect_INDEX_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        intellect_INDEX_CACHE_FILE.write_text(json.dumps(data))
+        _atomic_write_text(_intellect_index_cache_file(), json.dumps(data))
     except OSError:
         pass
 
@@ -3446,9 +4697,9 @@ def _load_intellect_index() -> Optional[dict]:
 
 def _load_stale_index_cache() -> Optional[dict]:
     """Fall back to stale cache when the network fetch fails."""
-    if intellect_INDEX_CACHE_FILE.exists():
+    if _intellect_index_cache_file().exists():
         try:
-            return json.loads(intellect_INDEX_CACHE_FILE.read_text())
+            return json.loads(_intellect_index_cache_file().read_text())
         except (OSError, json.JSONDecodeError):
             pass
     return None

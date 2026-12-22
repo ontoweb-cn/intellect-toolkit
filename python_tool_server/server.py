@@ -15,10 +15,15 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
+import re
 import signal
 import sys
+import threading
+import time
 import traceback
+from collections import deque
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -26,7 +31,39 @@ logger = logging.getLogger(__name__)
 # ── MCP Protocol Constants ─────────────────────────────────────────────
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+# Stage B TK-07: 兼容旧客户端 2024-11-05 与当前 2025-03-26；其它版本拒绝。
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26")
 BUFFER_SIZE = 65536
+DEFAULT_TOOL_CALL_TIMEOUT = 120.0
+MCP_FAIL_CLOSED_ENV = "INTELLECT_TOOL_SERVER_FAIL_CLOSED"
+
+# 错误脱敏：凭据模式与宿主绝对路径。
+_SENSITIVE_TEXT_RE = re.compile(
+    r"(?:\b(?:sk|ghp|gho|ghu|xoxb|xoxp)-[A-Za-z0-9_-]{6,}|Bearer\s+\S+|"
+    r"(?:api[_-]?key|password|secret|token)\s*[=:]\s*\S+)",
+    re.IGNORECASE,
+)
+_ABS_PATH_RE = re.compile(r"(?:/Users/|/home/|/private/|/tmp/|[A-Za-z]:\\)[^\s\"'<>]*")
+
+
+def sanitize_error_text(text: Any, limit: int = 400) -> str:
+    """Strip credentials/absolute paths/stack frames from error text."""
+    msg = str(text or "")
+    msg = _SENSITIVE_TEXT_RE.sub("[REDACTED]", msg)
+    msg = _ABS_PATH_RE.sub("<path>", msg)
+    msg = " ".join(msg.split())
+    return msg[:limit]
+
+
+def _resolve_fail_closed(value: bool | None) -> bool:
+    """Resolve fail-closed mode: explicit arg > env > production default True."""
+    if value is not None:
+        return bool(value)
+    raw = os.environ.get(MCP_FAIL_CLOSED_ENV)
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    # 生产默认 fail-closed；开发/测试可 --no-fail-closed 或 env 显式关闭。
+    return True
 
 # stdio 服务直接调用工具 handler，没有主程序的审批/人工确认层。这些 toolset
 # 的工具能执行任意命令、操控桌面、对外发消息，或通过子代理/定时任务/看板等
@@ -58,9 +95,13 @@ class MCPToolServer:
         toolset_filter: list[str] | None = None,
         expose_all: bool = False,
         deny_dangerous: bool = False,
+        fail_closed: bool | None = None,
+        call_timeout: float = DEFAULT_TOOL_CALL_TIMEOUT,
     ):
         from tools.registry import discover_builtin_tools, registry
 
+        self._fail_closed = _resolve_fail_closed(fail_closed)
+        self._call_timeout = float(call_timeout)
         discover_builtin_tools()
         # Remote 入口没有导入 model_tools 的副作用，必须显式发现已启用插件。
         # 沿用宿主插件白名单；不能仅暴露内置 tools/ 而遗漏领域插件。
@@ -72,6 +113,12 @@ class MCPToolServer:
         try:
             discover_plugins()
         except Exception as exc:  # noqa: BLE001
+            if self._fail_closed:
+                logger.error(
+                    "Plugin discovery failed (fail-closed): %s",
+                    sanitize_error_text(exc),
+                )
+                raise RuntimeError("plugin discovery failed (fail-closed)") from None
             logger.warning("Plugin discovery failed (non-fatal): %s", exc)
         self._registry = registry
         self._toolset_filter = toolset_filter
@@ -82,9 +129,20 @@ class MCPToolServer:
         self._tools: dict[str, dict[str, Any]] = {}
         self._capabilities = {"tools": {}}
         self._initialized = False
+        self._negotiated_version: str | None = None
+        self._active_calls = 0
+        self._max_concurrent_calls = 16
+        self._write_lock = threading.RLock()
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[Any, dict] = {}
+        self._cancelled_requests: deque = deque(maxlen=64)
+        self._client_info: dict = {}
+        self._server_closed = False
 
         # Build the tool index at init time
         self._build_tool_index()
+        if self._fail_closed and not self._tools:
+            raise RuntimeError("no tools available (fail-closed)")
 
     def _build_tool_index(self):
         """Scan the registry and build our tool index."""
@@ -139,12 +197,72 @@ class MCPToolServer:
                 "name": name,
                 "description": description,
                 "inputSchema": input_schema,
+                "_meta": {
+                    "intellect": {
+                        "schema_version": entry.schema_version,
+                        "risk_level": entry.risk_level,
+                        "capabilities": list(entry.capabilities),
+                        "cost": entry.cost,
+                        "side_effect": entry.side_effect,
+                        "requires_scope": list(entry.requires_scope),
+                        "default_enabled": entry.default_enabled,
+                    }
+                },
             }
             self._tools[name] = {
                 "mcp_spec": mcp_tool,
                 "handler": entry.handler,
                 "is_async": entry.is_async,
+                "requires_scope": list(entry.requires_scope),
             }
+
+        # Stage A: expose metadata/auto_load host helpers over MCP without
+        # increasing the registry tool count.
+        if not self._toolset_filter or "meta" in self._toolset_filter:
+            try:
+                def _describe_tools_handler(args, context=None, **kwargs):
+                    from tools.registry import registry
+                    toolset = args.get("toolset") if isinstance(args, dict) else None
+                    return json.dumps(registry.describe_tools(toolset=toolset, context=context))
+
+                def _auto_load_handler(args, context=None, **kwargs):
+                    # Host-only policy: never accept `config`/`allow_external`
+                    # from model-controlled tool arguments. Config comes from
+                    # the host-controlled env `INTELLECT_AUTO_LOAD_CONFIG`.
+                    import os as _os
+                    from tools.skills_tool import resolve_auto_load_skills
+                    cfg = None
+                    raw_cfg = _os.environ.get("INTELLECT_AUTO_LOAD_CONFIG")
+                    if raw_cfg:
+                        try:
+                            cfg = json.loads(raw_cfg)
+                        except Exception:
+                            cfg = None
+                    return json.dumps(resolve_auto_load_skills(
+                        context.to_dict() if context is not None else {},
+                        config=cfg,
+                    ))
+
+                for meta_name, meta_desc, meta_handler in (
+                    ("describe_tools", "Return stable tool metadata snapshot", _describe_tools_handler),
+                    ("resolve_auto_load_skills", "Resolve configured auto_load skills for host context", _auto_load_handler),
+                ):
+                    self._tools[meta_name] = {
+                        "mcp_spec": {
+                            "name": meta_name,
+                            "description": meta_desc,
+                            "inputSchema": {"type": "object", "properties": {}},
+                            "_meta": {"intellect": {"schema_version": "1", "risk_level": "low",
+                                                    "capabilities": ["meta"], "cost": "unknown",
+                                                    "side_effect": "none", "requires_scope": [],
+                                                    "default_enabled": True}},
+                        },
+                        "handler": meta_handler,
+                        "is_async": False,
+                        "requires_scope": [],
+                    }
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("meta tool registration skipped: %s", exc)
 
         if self._withheld:
             logger.warning(
@@ -229,6 +347,20 @@ class MCPToolServer:
             logger.warning("Invalid JSON-RPC message: %s — %s", e, line[:200])
             return None
 
+    def _read_message_checked(self) -> tuple[str, Any]:
+        """Read one line; distinguish EOF / empty / parse error / message."""
+        line = sys.stdin.readline()
+        if line == "":
+            return "eof", None
+        line = line.strip()
+        if not line:
+            return "empty", None
+        try:
+            return "message", json.loads(line)
+        except json.JSONDecodeError as exc:
+            logger.warning("Invalid JSON-RPC message: %s", sanitize_error_text(exc, 120))
+            return "parse_error", None
+
     def _send_message(self, msg: dict):
         """Write a JSON-RPC message to stdout.
 
@@ -240,8 +372,9 @@ class MCPToolServer:
         """
         try:
             payload = json.dumps(msg, ensure_ascii=False)
-            sys.stdout.write(payload + "\n")
-            sys.stdout.flush()
+            with self._write_lock:
+                sys.stdout.write(payload + "\n")
+                sys.stdout.flush()
         except BrokenPipeError:
             # Rust reader 已关闭 — 退出主循环
             raise SystemExit(0)
@@ -260,20 +393,247 @@ class MCPToolServer:
         """Send a JSON-RPC success response."""
         self._send_message({"jsonrpc": "2.0", "result": result, "id": id})
 
+    # ── Stage B TK-07 helpers: progress / cancel / timeout ───────────
+
+    def _require_initialized(self, id: Any) -> bool:
+        if self._initialized:
+            return True
+        self._send_error(id, -32600, "Server not initialized: send initialize first")
+        return False
+
+    def _emit_progress(
+        self,
+        progress_token: Any,
+        progress: float,
+        total: float | None = None,
+        message: str = "",
+    ) -> None:
+        if progress_token is None:
+            return
+        params: dict[str, Any] = {
+            "progressToken": progress_token,
+            "progress": progress,
+        }
+        if total is not None:
+            params["total"] = total
+        if message:
+            params["message"] = sanitize_error_text(message, 120)
+        try:
+            self._send_message({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": params,
+            })
+        except (BrokenPipeError, OSError):
+            pass
+
+    def _handle_cancelled(self, params: Any) -> None:
+        """Track notifications/cancelled, release waiter and cleanup state."""
+        if not isinstance(params, dict):
+            return
+        request_id = params.get("requestId", params.get("id"))
+        if not isinstance(request_id, (str, int)) or isinstance(request_id, bool):
+            logger.warning("Ignoring cancelled notification with invalid requestId type")
+            return
+        reason = sanitize_error_text(params.get("reason", ""), 120)
+        self._cancelled_requests.append(request_id)
+        with self._inflight_lock:
+            state = self._inflight.pop(request_id, None)
+            if state is not None and not state.get("responded"):
+                state["responded"] = True
+                state["cancelled"] = True
+                state["cancel"].set()
+                should_reply = True
+            else:
+                should_reply = False
+        if state is not None:
+            self._cleanup_call_processes(state)
+        logger.info("Cancelled request id=%s reason=%s", request_id, reason)
+        if should_reply:
+            try:
+                self._send_error(request_id, -32800, "Request cancelled")
+            except (BrokenPipeError, OSError):
+                pass
+
+    def _descendant_pids(self) -> set[int]:
+        try:
+            import psutil
+
+            return {
+                p.pid
+                for p in psutil.Process(os.getpid()).children(recursive=True)
+            }
+        except Exception:
+            return set()
+
+    def _cleanup_call_processes(self, state: dict, *, force: bool = False) -> None:
+        """Best-effort kill subprocesses spawned by a timed-out/cancelled call.
+
+        Pure-Python work in the worker thread cannot be forcibly killed by
+        Python; this covers process-level side effects (terminal/execute_code
+        style tools). To avoid killing another concurrent call's children we
+        only perform cleanup when this is the sole active call, unless force
+        is true (server EOF/shutdown).
+        """
+        baseline = state.get("baseline_pids")
+        if baseline is None:
+            return
+        with self._inflight_lock:
+            active = self._active_calls
+        if active > 1 and not force:
+            return
+        targets = self._descendant_pids() - set(baseline)
+        if not targets:
+            return
+        try:
+            import psutil
+
+            procs = [psutil.Process(pid) for pid in targets]
+        except Exception:
+            return
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        gone, alive = psutil.wait_procs(procs, timeout=0.5)
+        for p in alive:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if alive:
+            try:
+                psutil.wait_procs(alive, timeout=0.5)
+            except Exception:
+                pass
+
+    def _run_tool_call_worker(self, request_id: Any, params: Any, state: dict) -> None:
+        timeout = float(state.get("timeout") or self._call_timeout)
+        timer = None
+
+        def _on_timeout() -> None:
+            with self._inflight_lock:
+                if state.get("responded"):
+                    return
+                state["responded"] = True
+                state["timed_out"] = True
+                state["cancel"].set()
+                self._inflight.pop(request_id, None)
+            try:
+                self._send_error(request_id, -32001, "Request timed out")
+            except SystemExit:
+                raise
+            except Exception:
+                pass
+            self._cleanup_call_processes(state)
+
+        if state.get("slot") and "baseline_pids" not in state:
+            state["baseline_pids"] = self._descendant_pids()
+        if timeout > 0:
+            timer = threading.Timer(timeout, _on_timeout)
+            timer.daemon = True
+            timer.start()
+        try:
+            result = self._handle_tools_call(params, request_id, state=state)
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Worker error in tools/call:\n%s", traceback.format_exc())
+            with self._inflight_lock:
+                if state.get("responded"):
+                    return
+                state["responded"] = True
+            try:
+                self._send_error(
+                    request_id, -32603, f"Internal error: {sanitize_error_text(exc)}"
+                )
+            except (BrokenPipeError, OSError):
+                pass
+            return
+        finally:
+            if timer is not None:
+                timer.cancel()
+            with self._inflight_lock:
+                if self._inflight.get(request_id) is state:
+                    self._inflight.pop(request_id, None)
+                if state.get("slot"):
+                    state["slot"] = False
+                    self._active_calls = max(0, self._active_calls - 1)
+        with self._inflight_lock:
+            if state.get("responded"):
+                return
+            if state["cancel"].is_set() and not state.get("timed_out"):
+                state["responded"] = True
+                cancelled = True
+            else:
+                cancelled = False
+                if result is not None:
+                    state["responded"] = True
+        if cancelled:
+            try:
+                self._send_error(request_id, -32800, "Request cancelled")
+            except (BrokenPipeError, OSError):
+                pass
+            return
+        if result is not None:
+            try:
+                self._send_result(request_id, result)
+            except (BrokenPipeError, OSError):
+                pass
+
     # ── Method handlers ──────────────────────────────────────────────
 
     def _handle_initialize(self, params: dict | None, id: Any):
-        """MCP initialize handshake."""
-        client_version = (params or {}).get("protocolVersion", "")
+        """MCP initialize handshake with strict version/field validation."""
+        if self._initialized:
+            self._send_error(id, -32600, "Server already initialized")
+            return None
+        if not isinstance(params, dict):
+            self._send_error(id, -32602, "Invalid initialize params: expected object")
+            return None
+        protocol_version = params.get("protocolVersion")
+        if not isinstance(protocol_version, str) or protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            self._send_error(
+                id,
+                -32602,
+                "Unsupported protocolVersion",
+                data={"supported": list(SUPPORTED_PROTOCOL_VERSIONS)},
+            )
+            return None
+        errors: list[str] = []
+        capabilities = params.get("capabilities")
+        if not isinstance(capabilities, dict):
+            errors.append("capabilities must be an object")
+        client_info = params.get("clientInfo")
+        if not isinstance(client_info, dict):
+            errors.append("clientInfo is required")
+        else:
+            name = client_info.get("name")
+            if not isinstance(name, str) or not name.strip():
+                errors.append("clientInfo.name is required")
+            version = client_info.get("version")
+            if version is not None and not isinstance(version, str):
+                errors.append("clientInfo.version must be a string")
+        if errors:
+            self._send_error(
+                id, -32602, "Invalid initialize params", data={"errors": errors}
+            )
+            return None
         self._initialized = True
+        self._negotiated_version = protocol_version
+        self._client_info = {
+            "name": str(client_info.get("name", ""))[:128],
+            "version": str(client_info.get("version", ""))[:64],
+        }
         return {
-            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "protocolVersion": self._negotiated_version,
             "capabilities": {
                 "tools": {},  # signal that tools are supported
             },
             "serverInfo": {
                 "name": "intellect-tools",
-                "version": "0.8.9",
+                "version": "0.8.20",
             },
         }
 
@@ -283,52 +643,118 @@ class MCPToolServer:
 
     def _handle_tools_list(self, params: dict | None, id: Any):
         """MCP tools/list — return all available tools with schemas."""
+        if not self._require_initialized(id):
+            return None
         tools = [t["mcp_spec"] for t in self._tools.values()]
         return {"tools": tools}
 
-    def _handle_tools_call(self, params: dict | None, id: Any):
+    def _handle_tools_call(
+        self,
+        params: dict | None,
+        id: Any,
+        *,
+        state: dict | None = None,
+    ):
         """MCP tools/call — invoke a tool by name with arguments."""
-        if not params:
-            self._send_error(id, -32602, "Missing params")
+
+        def fail(code: int, message: str, data: Any = None) -> None:
+            if state is not None:
+                with self._inflight_lock:
+                    if state.get("responded"):
+                        return
+                    state["responded"] = True
+            self._send_error(id, code, message, data=data)
+
+        if not isinstance(params, dict):
+            fail(-32602, "Missing params")
             return None
 
         name = params.get("name", "")
         arguments = params.get("arguments", {})
-
-        if not name:
-            self._send_error(id, -32602, "Missing tool name")
+        if not isinstance(name, str) or not name:
+            fail(-32602, "Missing tool name")
+            return None
+        if not isinstance(arguments, dict):
+            fail(-32602, "Invalid arguments: expected object")
             return None
 
         tool = self._tools.get(name)
         if not tool:
-            available = list(self._tools.keys())
-            self._send_error(id, -32602, f"Unknown tool: {name}. Available: {available}")
+            # 只返回错误码，不回显内部路径/完整可用列表之外的敏感信息。
+            fail(-32602, f"Unknown tool: {sanitize_error_text(name, 80)}")
             return None
+
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        progress_token = meta.get("progressToken")
+        if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int)):
+            progress_token = None
+        cancel_event = state["cancel"] if state is not None else threading.Event()
 
         # Invoke the tool handler
         try:
             handler = tool["handler"]
             is_async = tool["is_async"]
             # 会话归属只能来自宿主通过 MCP 元数据传入的上下文，不能从模型
-            # arguments 中提取。每次调用使用局部变量，避免共享桥接串会话。
+            # arguments 中提取（arguments 里的 tenant_id/budget_token 等一律忽略）。
             import inspect
-            meta = params.get("_meta", {})
-            context = meta.get("intellect", {}) if isinstance(meta, dict) else {}
+            context = meta.get("intellect", {})
             task_id = context.get("task_id") if isinstance(context, dict) else None
-            kwargs = {}
+            from tools.registry import (
+                ToolCallContext,
+                reset_current_tool_call_context,
+                set_current_tool_call_context,
+            )
+            ctx_obj = ToolCallContext.from_meta(context if isinstance(context, dict) else None)
+            requires_scope = tool.get("requires_scope") or []
+            if requires_scope and (
+                ctx_obj is None or not all(ctx_obj.has(f) for f in requires_scope)
+            ):
+                return {
+                    "content": [{"type": "text", "text": json.dumps({
+                        "error": "SCOPE_CONTEXT_REQUIRED",
+                        "code": "SCOPE_CONTEXT_REQUIRED",
+                        "tool": name,
+                    })}],
+                    "isError": True,
+                }
+            kwargs: dict[str, Any] = {}
+            signature = inspect.signature(handler)
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in signature.parameters.values()
+            )
+            if ctx_obj is not None and ("context" in signature.parameters or accepts_kwargs):
+                kwargs["context"] = ctx_obj
             if isinstance(task_id, str) and 0 < len(task_id) <= 256:
-                signature = inspect.signature(handler)
-                if "task_id" in signature.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values()
-                ):
+                if "task_id" in signature.parameters or accepts_kwargs:
                     kwargs["task_id"] = task_id
+            if "progress_callback" in signature.parameters or accepts_kwargs:
+                progress_counter = {"value": 0}
 
-            if is_async:
-                # Run async handler synchronously in the event loop
-                import asyncio
-                result = asyncio.run(handler(arguments, **kwargs))
-            else:
-                result = handler(arguments, **kwargs)
+                def progress_callback(progress=None, total=None, message="") -> None:
+                    if progress_token is None:
+                        return
+                    if progress is None:
+                        progress_counter["value"] += 1
+                        progress = progress_counter["value"]
+                    self._emit_progress(progress_token, progress, total, str(message or ""))
+
+                kwargs["progress_callback"] = progress_callback
+            if "cancel_event" in signature.parameters or accepts_kwargs:
+                kwargs["cancel_event"] = cancel_event
+
+            if progress_token is not None:
+                self._emit_progress(progress_token, 0, 1)
+            token = set_current_tool_call_context(ctx_obj)
+            try:
+                if is_async:
+                    # Run async handler synchronously in the event loop
+                    import asyncio
+                    result = asyncio.run(handler(arguments, **kwargs))
+                else:
+                    result = handler(arguments, **kwargs)
+            finally:
+                reset_current_tool_call_context(token)
 
             if isinstance(result, str):
                 # The tool result is a JSON string (e.g.
@@ -339,13 +765,18 @@ class MCPToolServer:
                 content_text = json.dumps(result, ensure_ascii=False)
 
             mcp_result = {"content": [{"type": "text", "text": content_text}]}
+            if progress_token is not None:
+                self._emit_progress(progress_token, 1, 1)
             return mcp_result
 
         except Exception as exc:
             tb = traceback.format_exc()
             logger.error("Tool %s failed:\n%s", name, tb)
             return {
-                "content": [{"type": "text", "text": f"Error: {exc}"}],
+                "content": [{
+                    "type": "text",
+                    "text": f"Error: {sanitize_error_text(f'{type(exc).__name__}: {exc}')}",
+                }],
                 "isError": True,
             }
 
@@ -354,9 +785,29 @@ class MCPToolServer:
     def serve_forever(self):
         """Read JSON-RPC messages from stdin and respond on stdout."""
         while True:
-            msg = self._read_message()
-            if msg is None:
-                break  # EOF
+            kind, msg = self._read_message_checked()
+            if kind == "eof":
+                break
+            if kind == "empty":
+                continue
+            if kind == "parse_error":
+                try:
+                    self._send_error(None, -32700, "Parse error")
+                except (BrokenPipeError, OSError):
+                    break
+                continue
+            if not isinstance(msg, dict):
+                try:
+                    self._send_error(None, -32600, "Invalid Request")
+                except (BrokenPipeError, OSError):
+                    break
+                continue
+            if msg.get("jsonrpc") != "2.0":
+                try:
+                    self._send_error(msg.get("id"), -32600, "Invalid Request")
+                except (BrokenPipeError, OSError):
+                    break
+                continue
 
             req_id = msg.get("id")
             method = msg.get("method", "")
@@ -364,14 +815,24 @@ class MCPToolServer:
 
             # Handle notifications (no id)
             if req_id is None:
-                if method == "notifications/initialized":
-                    pass  # client confirmed initialization
-                elif method == "notifications/cancelled":
-                    pass
+                try:
+                    if method == "notifications/initialized":
+                        pass  # client confirmed initialization
+                    elif method == "notifications/cancelled":
+                        self._handle_cancelled(params)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Ignoring malformed notification: %s", sanitize_error_text(exc, 120))
                 continue
 
-            # Route to handler
             try:
+                if (
+                    not isinstance(method, str)
+                    or not method
+                    or not isinstance(req_id, (str, int))
+                    or isinstance(req_id, bool)
+                ):
+                    self._send_error(req_id, -32600, "Invalid Request")
+                    continue
                 if method == "initialize":
                     result = self._handle_initialize(params, req_id)
                 elif method == "ping":
@@ -379,24 +840,81 @@ class MCPToolServer:
                 elif method == "tools/list":
                     result = self._handle_tools_list(params, req_id)
                 elif method == "tools/call":
-                    result = self._handle_tools_call(params, req_id)
+                    if not self._require_initialized(req_id):
+                        continue
+                    timeout = self._call_timeout
+                    if isinstance(params, dict):
+                        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                        intellect_meta = (
+                            meta.get("intellect") if isinstance(meta.get("intellect"), dict) else {}
+                        )
+                        raw_timeout = intellect_meta.get("timeout")
+                        if (
+                            isinstance(raw_timeout, (int, float))
+                            and not isinstance(raw_timeout, bool)
+                            and math.isfinite(float(raw_timeout))
+                            and 0 < float(raw_timeout) <= 3600
+                        ):
+                            timeout = float(raw_timeout)
+                    state = {
+                        "cancel": threading.Event(),
+                        "responded": False,
+                        "cancelled": False,
+                        "timed_out": False,
+                        "timeout": timeout,
+                        "started_at": time.monotonic(),
+                        "slot": True,
+                    }
+                    with self._inflight_lock:
+                        if self._active_calls >= self._max_concurrent_calls:
+                            self._send_error(
+                                req_id,
+                                -32000,
+                                "Too many concurrent tool calls; retry later",
+                            )
+                            continue
+                        self._active_calls += 1
+                        self._inflight[req_id] = state
+                    worker = threading.Thread(
+                        target=self._run_tool_call_worker,
+                        args=(req_id, params, state),
+                        name=f"tools-call-{req_id}",
+                        daemon=True,
+                    )
+                    worker.start()
+                    continue
                 else:
-                    self._send_error(req_id, -32601, f"Method not found: {method}")
+                    self._send_error(req_id, -32601, f"Method not found: {sanitize_error_text(method, 80)}")
                     continue
 
                 if result is not None:
                     self._send_result(req_id, result)
 
+            except SystemExit:
+                raise
             except Exception as exc:
                 tb = traceback.format_exc()
                 logger.error("Unhandled error in method %s:\n%s", method, tb)
                 try:
-                    self._send_error(req_id, -32603, f"Internal error: {exc}")
+                    self._send_error(req_id, -32603, f"Internal error: {sanitize_error_text(exc)}")
                 except SystemExit:
                     # 保留退出码（0=对端断开，1=其它 stdout 写失败）
                     raise
                 except (BrokenPipeError, OSError):
                     break  # stdout 断开，退出主循环
+        # EOF / 断开：取消并清理所有 in-flight 请求状态。
+        with self._inflight_lock:
+            pending = list(self._inflight.values())
+            self._inflight.clear()
+        for state in pending:
+            try:
+                state["cancel"].set()
+            except Exception:
+                pass
+            try:
+                self._cleanup_call_processes(state, force=True)
+            except Exception:
+                pass
 
 
 def main():
@@ -435,6 +953,29 @@ def main():
             "untrusted MCP clients."
         ),
     )
+    fail_group = parser.add_mutually_exclusive_group()
+    fail_group.add_argument(
+        "--fail-closed",
+        dest="fail_closed",
+        action="store_true",
+        default=None,
+        help=(
+            "Fail-closed mode (production default): reject invalid protocol/config/plugin "
+            "startup instead of silently degrading."
+        ),
+    )
+    fail_group.add_argument(
+        "--no-fail-closed",
+        dest="fail_closed",
+        action="store_false",
+        help="Explicitly disable fail-closed mode for development/tests.",
+    )
+    parser.add_argument(
+        "--call-timeout",
+        type=float,
+        default=DEFAULT_TOOL_CALL_TIMEOUT,
+        help=f"Default tools/call timeout seconds (default: {DEFAULT_TOOL_CALL_TIMEOUT:g})",
+    )
     parser.add_argument(
         "--verbose", "-v",
         action="store_true",
@@ -450,11 +991,18 @@ def main():
 
     toolset_filter = args.toolset.split(",") if args.toolset else None
 
-    server = MCPToolServer(
-        toolset_filter=toolset_filter,
-        expose_all=args.expose_all,
-        deny_dangerous=args.deny_dangerous_tools,
-    )
+    try:
+        server = MCPToolServer(
+            toolset_filter=toolset_filter,
+            expose_all=args.expose_all,
+            deny_dangerous=args.deny_dangerous_tools,
+            fail_closed=args.fail_closed,
+            call_timeout=args.call_timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("MCP server startup failed: %s", sanitize_error_text(exc))
+        sys.stderr.write(f"ERROR: MCP server startup failed: {sanitize_error_text(exc)}\n")
+        raise SystemExit(1) from None
     logger.info(
         "Intellect Tool MCP Server starting with %d tools on stdio",
         len(server._tools),

@@ -1,0 +1,7 @@
+{
+  "schema_version": "t10.v1",
+  "events": [
+    {"event": "plugin.reloaded", "generation": 1, "plugin": "e2e-plugin"},
+    {"event": "plugin.unloaded", "generation": 2, "plugin": "e2e-plugin"}
+  ]
+}
