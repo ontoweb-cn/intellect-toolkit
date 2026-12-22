@@ -730,11 +730,14 @@ def test_plugin_reload_success_failure_rollback_update_and_events(tmp_path: Path
         assert events[-1]["event"] == "plugin.unloaded"
         assert all(set(e.keys()) == {"event", "generation", "plugin"} for e in events)
         assert all(e["generation"] > 0 for e in events)
-        contract = Path("/Users/simon/project/intellect-team/tests/e2e-tests/fixtures/hermes-team-contracts/plugin_reload_events.v1.json")
-        if contract.is_file():
-            c = json.loads(contract.read_text(encoding="utf-8"))
-            assert c["schema_version"] == exported["schema_version"]
-            assert set(c["events"][0].keys()) == set(events[0].keys())
+        contract = (
+            Path(__file__).resolve().parents[1]
+            / "tests/e2e-tests/fixtures/hermes-toolkit-contracts/plugin_reload_events.v1.json"
+        )
+        assert contract.is_file(), f"missing frozen contract mirror: {contract}"
+        c = json.loads(contract.read_text(encoding="utf-8"))
+        assert c["schema_version"] == exported["schema_version"]
+        assert set(c["events"][0].keys()) == set(events[0].keys())
         diff = reload_diff(["a", "b"], ["b", "c"])
         assert diff == {
             "added": ["c"], "removed": ["a"], "unchanged": ["b"],

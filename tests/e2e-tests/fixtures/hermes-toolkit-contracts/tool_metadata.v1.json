@@ -1,0 +1,35 @@
+{
+  "schema_version": "t10.v1",
+  "tools": [
+    {
+      "name": "shell",
+      "metadata": {
+        "schema_version": "1",
+        "risk_level": "high",
+        "capabilities": ["exec", "write"],
+        "cost": "medium",
+        "side_effect": "workspace_write"
+      }
+    },
+    {
+      "name": "read",
+      "metadata": {
+        "schema_version": "1",
+        "risk_level": "low",
+        "capabilities": ["read"],
+        "cost": "low",
+        "side_effect": "none"
+      }
+    },
+    {
+      "name": "unclassified_tool",
+      "metadata": {
+        "schema_version": "1",
+        "risk_level": "unknown",
+        "capabilities": [],
+        "cost": null,
+        "side_effect": null
+      }
+    }
+  ]
+}

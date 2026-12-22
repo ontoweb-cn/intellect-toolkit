@@ -1,0 +1,26 @@
+{
+  "schema_version": "t10.v1",
+  "skills": [
+    {
+      "name": "alpha-review",
+      "content": "Review checklist body",
+      "truncated": false,
+      "tenant_id": "e2e-hermes-team-phase2-20261221-tenant-a",
+      "profile": "e2e-profile-a"
+    },
+    {
+      "name": "beta-long",
+      "content": "Long skill body that may be truncated by host limits",
+      "truncated": true,
+      "tenant_id": "e2e-hermes-team-phase2-20261221-tenant-a",
+      "profile": "e2e-profile-a"
+    },
+    {
+      "name": "other-tenant-skill",
+      "content": "must not leak across tenants",
+      "truncated": false,
+      "tenant_id": "e2e-hermes-team-phase2-20261221-tenant-b",
+      "profile": "e2e-profile-a"
+    }
+  ]
+}

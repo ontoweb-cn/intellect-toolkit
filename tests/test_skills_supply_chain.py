@@ -841,3 +841,39 @@ def test_concurrent_update_and_verify_stabilizes(tmp_path: Path, monkeypatch):
     final = hub.verify_hub_skills()
     assert final["ok"] is True
     assert "V5" in (dst / "SKILL.md").read_text()
+
+
+def test_backup_quota_prunes_oldest_across_skills(tmp_path: Path, monkeypatch):
+    from tools import skills_hub as hub
+
+    home = _home(tmp_path, monkeypatch)
+    backups_root = home / "skills" / ".hub" / "backups"
+    backups_root.mkdir(parents=True, exist_ok=True)
+    # Two skills, two backups each (oldest first by backup dir name).
+    payload = "x" * 1024
+    for skill, stamps in (("skill-a", ("20260101000000-aaa", "20260102000000-bbb")),
+                          ("skill-b", ("20260103000000-ccc", "20260104000000-ddd"))):
+        for stamp in stamps:
+            d = backups_root / skill / stamp / "skill"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(payload, encoding="utf-8")
+    removed = hub._prune_backups_quota(max_bytes=2500)
+    # 4 backups x ~1KB > 2.5KB; newest per skill (bbb, ddd) are protected:
+    # aaa and ccc are removed, bbb/ddd remain.
+    assert removed == 2
+    remaining = sorted(p.name for p in backups_root.glob("*/*"))
+    assert remaining == ["20260102000000-bbb", "20260104000000-ddd"]
+    assert not (backups_root / "skill-a" / "20260101000000-aaa").exists()
+
+    # Under quota -> no-op.
+    assert hub._prune_backups_quota(max_bytes=1024 * 1024) == 0
+    # Env override is honored: both remaining backups are protected (newest
+    # per skill), so quota cleanup refuses to remove them even when exceeded.
+    monkeypatch.setenv("SKILLS_HUB_BACKUPS_MAX_BYTES", "1200")
+    assert hub._prune_backups_quota() == 0
+    assert sorted(p.name for p in backups_root.glob("*/*")) == [
+        "20260102000000-bbb",
+        "20260104000000-ddd",
+    ]
+    monkeypatch.setenv("SKILLS_HUB_BACKUPS_MAX_BYTES", "not-a-number")
+    assert hub._backups_quota_bytes() == 256 * 1024 * 1024

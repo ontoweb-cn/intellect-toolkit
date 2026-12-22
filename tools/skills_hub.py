@@ -3781,6 +3781,86 @@ def _prune_backups(skill_name: str, keep: int = 3) -> None:
             _remove_tree(old)
         except OSError:
             logger.debug("Could not prune backup %s", old)
+    _prune_backups_quota()
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += (Path(root) / name).stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+def _backups_quota_bytes() -> int:
+    raw = os.environ.get("SKILLS_HUB_BACKUPS_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return 256 * 1024 * 1024
+
+
+def _prune_backups_quota(max_bytes: Optional[int] = None) -> int:
+    """Enforce a total size quota over `.hub/backups` (oldest backups first).
+
+    Returns the number of removed backup directories.  The newest backup of
+    every skill is always preserved (rollback safety), so the quota may not be
+    met when only protected backups remain; older backups are removed across
+    skills in (name, mtime) order.  Configurable via
+    ``SKILLS_HUB_BACKUPS_MAX_BYTES`` (default 256 MiB).
+    """
+    limit = max_bytes if max_bytes is not None else _backups_quota_bytes()
+    root = _backups_dir()
+    if limit <= 0 or not root.exists():
+        return 0
+    entries: list[tuple[str, float, Path, int]] = []
+    protected: set[Path] = set()
+    total = 0
+    try:
+        skill_dirs = [d for d in root.iterdir() if d.is_dir()]
+    except OSError:
+        return 0
+    for skill_dir in skill_dirs:
+        try:
+            backups = [d for d in skill_dir.iterdir() if d.is_dir()]
+        except OSError:
+            continue
+        backups.sort(key=lambda d: d.name)
+        if backups:
+            # Never delete a skill's most recent backup.
+            protected.add(backups[-1])
+        for backup in backups:
+            size = _dir_size_bytes(backup)
+            total += size
+            try:
+                mtime = backup.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            entries.append((backup.name, mtime, backup, size))
+    removed = 0
+    for _name, _mtime, backup, size in sorted(entries, key=lambda e: (e[0], e[1])):
+        if total <= limit:
+            break
+        if backup in protected:
+            continue
+        try:
+            _remove_tree(backup)
+            total -= size
+            removed += 1
+            logger.info("Pruned backup %s (%d bytes) to satisfy quota", backup, size)
+        except OSError:
+            logger.debug("Could not prune quota backup %s", backup)
+    return removed
 
 
 def _write_provenance(install_dir: Path, bundle: SkillBundle, tier: str) -> None:
