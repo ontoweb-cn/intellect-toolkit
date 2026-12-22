@@ -167,3 +167,8 @@
 - **技能与结果存储**：`install_from_quarantine` 的 `.provenance.json` 写入失败会删除安装目录并抛错（不再静默留下无来源技能）；`list_locked_skill_names` 修正重复调用/布尔表达式；`tool_result_storage` 的持久化文件名对 `tool_use_id` 做安全字符清洗（防路径穿越）。
 - **残余项进一步修复**：`discover_first=false` 现在进入 legacy connect-first 模式（`MCPServerTask._configure_discovery_policy` 关闭动态 `message_handler`/`tools/list_changed` 刷新，仅一次性 `list_tools`，`discover_first=true` 保留动态刷新），仍记录降级告警；插件配置敏感键/敏感值落盘前用 `enc:v1:` 认证加密（HMAC-SHA256 流加密 + 认证 tag，密钥来自 `INTELLECT_PLUGIN_CONFIG_KEY`（hex/base64 32 字节）或 `$INTELLECT_HOME/.plugin-config.key` 0600，校验失败 fail-closed 返回空配置）；`tools/call` 超时/取消时除设置协作 `cancel_event` 外，还会在单活跃调用场景强杀该调用派生的子进程（`psutil` 递归子进程 terminate/kill），纯 Python 线程内工作仍无法强制终止（记 R6）。
 - **残余口径**：纯 Python 线程取消/超时仍为协作式（无法安全强杀线程）；插件配置密钥与配置同目录存放（0600，运维应通过 `INTELLECT_PLUGIN_CONFIG_KEY` 外置更好）；无生产部署/真实模型推理验证。
+
+## 10. 技术评审修复（2026-12-22）
+
+- **MCP EOF 子进程清理**：`python_tool_server/server.py` 的 `serve_forever` EOF/断开路径在取消所有 in-flight 请求后调用 `_cleanup_call_processes(state, force=True)`；`_cleanup_call_processes` 增加 `force` 参数，EOF 时即使存在多个并发调用也会对该调用基线派生子进程 terminate/kill，避免宿主退出后遗留孤儿进程。
+- 超时/取消路径保持 `force=False`（仅单活跃调用清理，避免误杀其他并发调用子进程）；纯 Python 线程内工作仍无法强制终止（R6 口径不变）。

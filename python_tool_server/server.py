@@ -460,20 +460,21 @@ class MCPToolServer:
         except Exception:
             return set()
 
-    def _cleanup_call_processes(self, state: dict) -> None:
+    def _cleanup_call_processes(self, state: dict, *, force: bool = False) -> None:
         """Best-effort kill subprocesses spawned by a timed-out/cancelled call.
 
         Pure-Python work in the worker thread cannot be forcibly killed by
         Python; this covers process-level side effects (terminal/execute_code
         style tools). To avoid killing another concurrent call's children we
-        only perform cleanup when this is the sole active call.
+        only perform cleanup when this is the sole active call, unless force
+        is true (server EOF/shutdown).
         """
         baseline = state.get("baseline_pids")
         if baseline is None:
             return
         with self._inflight_lock:
             active = self._active_calls
-        if active > 1:
+        if active > 1 and not force:
             return
         targets = self._descendant_pids() - set(baseline)
         if not targets:
@@ -902,6 +903,10 @@ class MCPToolServer:
         for state in pending:
             try:
                 state["cancel"].set()
+            except Exception:
+                pass
+            try:
+                self._cleanup_call_processes(state, force=True)
             except Exception:
                 pass
 

@@ -113,3 +113,9 @@
 - **TK-03**：`intellect_toolkit/plugin_validate.py` 提供 v1/v2 归一化、字段/路径/版本/能力一致性/最小宿主版本/树哈希/tier 校验；`PluginManifest` 扩展 v2 字段；`_parse_manifest` 校验失败返回 None；`_load` 失败回滚已注册工具且错误脱敏；11 个随包插件 yaml 已升级 `schema_version: 2 / tier: official / capabilities / default: true`。
 - **TK-06**：`resolve_auto_load_skills(context, config, max_chars)` 默认空列表、稳定排序 `(-priority,name)`、去重、enabled/blocked、tenant/profile 过滤、上限/截断标记；`skill_manage` 新增 `lock/unlock/create_dir`，写操作受 `.lock.json` 保护（解锁/加锁写 `skill_audit.jsonl`），`create_dir` 拒绝路径穿越/符号链接逃逸；`validate_skill_lint` 与 `INTELLECT_SKILL_INDEX_DESC_LIMIT` 控制描述长度；`skills_guard` 新增 external tier 策略矩阵（忽略自报 trust）。
 - **限制（R6）**：真实双仓 stdio 联调待执行；MCP `tools/call` 尚未把 `_meta.intellect` 转为 `ToolCallContext`；宿主 curator 归档需调用 `locked_skill_names`；`tools/list` 元数据字段已对齐 team T-10 解析契约。
+
+## 8. 技术评审修复（2026-12-22）
+
+- **插件树符号链接 fail-closed**：`plugin_validate.validate_plugin_dir` 递归拒绝插件树内任意符号链接（不再仅检查根目录/`plugin.yaml`），`compute_tree_sha256` 改用 `os.walk(followlinks=False)` 并跳过符号链接，避免校验通过后加载器跟随链接执行根目录外代码。
+- **嵌套敏感配置加密**：`plugin_host._encrypt_config_tree` 递归传递 `_sensitive_ancestor`，父级敏感键（如 `credentials`/`token`）下嵌套 dict/list 中所有字符串统一加密，修复 `{"credentials":{"value":"..."}}` 落盘明文问题。
+- **配置密钥创建竞态**：`_load_config_key(create=True)` 将 `O_EXCL` 的 `os.open` 纳入 `try` 并正确捕获 `FileExistsError` 重载已创建密钥，避免多进程/线程首次创建密钥时后到者崩溃。

@@ -447,15 +447,19 @@ def _load_config_key(home: Optional[Any] = None, *, create: bool = False) -> byt
         raise ValueError("plugin config key missing")
     key_path.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(32)
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # Another process/thread created the key first; load its key.
+        return _load_config_key(home, create=False)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(key.hex())
             fh.flush()
             os.fsync(fh.fileno())
         return key
-    except FileExistsError:
-        return _load_config_key(home, create=False)
+    except Exception:
+        raise
 
 
 def _keystream_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
@@ -503,19 +507,40 @@ def _decrypt_config_value(key: bytes, token: str) -> str:
         raise ValueError("encrypted plugin config decode failed") from exc
 
 
-def _encrypt_config_tree(key: bytes, value: Any, *, _key_name: Optional[str] = None) -> Any:
+def _encrypt_config_tree(
+    key: bytes,
+    value: Any,
+    *,
+    _key_name: Optional[str] = None,
+    _sensitive_ancestor: bool = False,
+) -> Any:
+    sensitive = _sensitive_ancestor or (
+        _key_name is not None and _is_sensitive_key(_key_name)
+    )
     if isinstance(value, dict):
         return {
-            k: _encrypt_config_tree(key, v, _key_name=k if isinstance(k, str) else None)
+            k: _encrypt_config_tree(
+                key,
+                v,
+                _key_name=k if isinstance(k, str) else None,
+                _sensitive_ancestor=sensitive,
+            )
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_encrypt_config_tree(key, v, _key_name=_key_name) for v in value]
+        return [
+            _encrypt_config_tree(
+                key,
+                v,
+                _key_name=_key_name,
+                _sensitive_ancestor=sensitive,
+            )
+            for v in value
+        ]
     if isinstance(value, str):
-        sensitive = (_key_name is not None and _is_sensitive_key(_key_name)) or bool(
-            _SENSITIVE_VALUE_RE.search(value)
-        )
-        if sensitive and not value.startswith(_ENCRYPTED_PREFIX):
+        if (sensitive or bool(_SENSITIVE_VALUE_RE.search(value))) and not value.startswith(
+            _ENCRYPTED_PREFIX
+        ):
             return _encrypt_config_value(key, value)
     return value
 

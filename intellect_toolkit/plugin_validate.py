@@ -8,6 +8,7 @@ host paths (sanitized relative paths only).
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from pathlib import Path
 from typing import Any, Iterable
@@ -41,6 +42,21 @@ def _version_tuple(value: str) -> tuple[int, ...] | None:
     if not m:
         return None
     return tuple(int(x) for x in m.groups())
+
+
+def _walk_for_symlinks(root: Path, errors: list[str]) -> None:
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in list(dirnames) + list(filenames):
+            path = base / name
+            if path.is_symlink():
+                try:
+                    rel = path.relative_to(root).as_posix()
+                except ValueError:
+                    rel = path.name
+                errors.append(f"symlink is not allowed inside plugin tree: {rel}")
+                if name in dirnames:
+                    dirnames.remove(name)
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -92,17 +108,24 @@ def compute_tree_sha256(plugin_dir: Path, excludes: Iterable[str] | None = None)
 
     h = hashlib.sha256()
     files = []
-    for path in root.rglob("*"):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(root)
-        rel_parts = rel.parts
-        if any(p in skip_names for p in rel_parts):
-            continue
-        name = rel.name
-        if any(name.endswith(g.lstrip("*")) for g in skip_globs):
-            continue
-        files.append((rel.as_posix(), path))
+    # Never follow directory symlinks; symlink files are skipped here and
+    # rejected outright by validate_plugin_dir (fail-closed).
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames if not (base / d).is_symlink()
+        ]
+        for name in filenames:
+            path = base / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            rel_parts = rel.parts
+            if any(p in skip_names for p in rel_parts):
+                continue
+            if any(name.endswith(g.lstrip("*")) for g in skip_globs):
+                continue
+            files.append((rel.as_posix(), path))
     for rel_posix, path in sorted(files, key=lambda item: item[0]):
         h.update(rel_posix.encode("utf-8"))
         h.update(b"\0")
@@ -275,6 +298,12 @@ def validate_plugin_dir(
         return None, ["plugin.yaml missing"]
     if manifest_file.is_symlink():
         return None, ["plugin.yaml symlink is not allowed"]
+    # Reject symlinks anywhere inside the plugin tree: skipped symlink files
+    # could otherwise execute out-of-root code after hash validation passes.
+    symlink_error: list[str] = []
+    _walk_for_symlinks(plugin_dir, symlink_error)
+    if symlink_error:
+        return None, symlink_error
     try:
         if data is None:
             data = yaml.safe_load(manifest_file.read_text(encoding="utf-8")) or {}
