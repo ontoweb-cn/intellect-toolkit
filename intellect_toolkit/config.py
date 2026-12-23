@@ -1385,6 +1385,14 @@ DEFAULT_CONFIG = {
             "fields": ["model", "context_pct", "cwd"],  # Order shown; drop any to hide
         },
         "copy_shortcut": "auto",  # "auto" (platform default) | "ctrl_c" | "ctrl_shift_c" | "disabled"
+        # Classic CLI / TUI interaction (Phase 4, manual §8):
+        # vim_mode enables prompt_toolkit VI editing (NORMAL/INSERT/REPLACE),
+        # inline_images is auto | kitty | iterm | unicode | off, and
+        # status_bar.fields filters the footer without reordering it
+        # ([] = every field; git_branch/total_tokens are explicit-only).
+        "vim_mode": False,
+        "inline_images": "auto",
+        "status_bar": {"fields": []},
     },
 
     # Privacy settings
