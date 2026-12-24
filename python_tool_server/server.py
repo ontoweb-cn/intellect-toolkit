@@ -120,6 +120,15 @@ class MCPToolServer:
                 )
                 raise RuntimeError("plugin discovery failed (fail-closed)") from None
             logger.warning("Plugin discovery failed (non-fatal): %s", exc)
+        # Capture the Rust-owned generation baseline right after startup
+        # discovery so any later plugin mutation triggers a reload on the very
+        # next tools/list or tools/call (not just after a second mutation).
+        try:
+            from intellect_toolkit.plugin_host import mark_runtime_generation_baseline
+
+            mark_runtime_generation_baseline()
+        except Exception:  # noqa: BLE001
+            logger.debug("runtime generation baseline capture skipped", exc_info=True)
         self._registry = registry
         self._toolset_filter = toolset_filter
         self._expose_all = expose_all
@@ -145,7 +154,10 @@ class MCPToolServer:
             raise RuntimeError("no tools available (fail-closed)")
 
     def _build_tool_index(self):
-        """Scan the registry and build our tool index."""
+        """Scan the registry and build our tool index (atomic swap)."""
+        built_tools: dict[str, dict[str, Any]] = {}
+        withheld: list[str] = []
+        dangerous_exposed: list[str] = []
         for entry in self._registry._snapshot_entries():
             if self._toolset_filter and entry.toolset not in self._toolset_filter:
                 continue
@@ -155,9 +167,9 @@ class MCPToolServer:
             # --deny-dangerous-tools 把命令执行/写盘/外发三类工具整体摘掉。
             if entry.toolset in _DANGEROUS_TOOLSETS:
                 if self._deny_dangerous:
-                    self._withheld.append(entry.name)
+                    withheld.append(entry.name)
                     continue
-                self._dangerous_exposed.append(entry.name)
+                dangerous_exposed.append(entry.name)
 
             name = entry.name
             schema = entry.schema
@@ -209,7 +221,7 @@ class MCPToolServer:
                     }
                 },
             }
-            self._tools[name] = {
+            built_tools[name] = {
                 "mcp_spec": mcp_tool,
                 "handler": entry.handler,
                 "is_async": entry.is_async,
@@ -251,7 +263,7 @@ class MCPToolServer:
                     ("describe_tools", "Return stable tool metadata snapshot", _describe_tools_handler),
                     ("resolve_auto_load_skills", "Resolve configured auto_load skills for host context", _auto_load_handler),
                 ):
-                    self._tools[meta_name] = {
+                    built_tools[meta_name] = {
                         "mcp_spec": {
                             "name": meta_name,
                             "description": meta_desc,
@@ -268,19 +280,43 @@ class MCPToolServer:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("meta tool registration skipped: %s", exc)
 
-        if self._withheld:
+        with self._write_lock:
+            self._tools = built_tools
+            self._withheld = withheld
+            self._dangerous_exposed = dangerous_exposed
+
+        if withheld:
             logger.warning(
                 "withheld %d dangerous tool(s): %s (--deny-dangerous-tools)",
-                len(self._withheld),
-                ", ".join(sorted(self._withheld)),
+                len(withheld),
+                ", ".join(sorted(withheld)),
             )
-        elif self._dangerous_exposed:
+        elif dangerous_exposed:
             logger.warning(
                 "exposing %d tool(s) from dangerous toolsets without an approval layer "
                 "over stdio: %s — pass --deny-dangerous-tools if this client is not trusted",
-                len(self._dangerous_exposed),
-                ", ".join(sorted(self._dangerous_exposed)),
+                len(dangerous_exposed),
+                ", ".join(sorted(dangerous_exposed)),
             )
+
+    def _maybe_reload_runtime(self) -> None:
+        """Refresh plugin runtime + rebuild tool index when Rust bumped the generation."""
+        try:
+            from intellect_toolkit.plugin_host import ensure_runtime_fresh
+        except Exception:
+            return
+        try:
+            changed = ensure_runtime_fresh()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("plugin runtime refresh check failed: %s", exc)
+            return
+        if not changed:
+            return
+        try:
+            self._build_tool_index()
+            logger.info("tool index rebuilt after plugin runtime refresh (%d tools)", len(self._tools))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("tool index rebuild after plugin refresh failed: %s", exc)
 
     # ── Tool availability diagnostics ──────────────────────────────────
 
@@ -649,7 +685,9 @@ class MCPToolServer:
         """MCP tools/list — return all available tools with schemas."""
         if not self._require_initialized(id):
             return None
-        tools = [t["mcp_spec"] for t in self._tools.values()]
+        self._maybe_reload_runtime()
+        with self._write_lock:
+            tools = [t["mcp_spec"] for t in self._tools.values()]
         return {"tools": tools}
 
     def _handle_tools_call(
@@ -682,6 +720,7 @@ class MCPToolServer:
             fail(-32602, "Invalid arguments: expected object")
             return None
 
+        self._maybe_reload_runtime()
         tool = self._tools.get(name)
         if not tool:
             # 只返回错误码，不回显内部路径/完整可用列表之外的敏感信息。

@@ -1912,6 +1912,123 @@ def ensure_plugins_discovered(force: bool = False):
 
 
 # ---------------------------------------------------------------------------
+# C1-Rust runtime refresh: Rust Gateway is the management authority and writes
+# `$INTELLECT_HOME/.cache/plugin_admin_generation` after every plugin state
+# change. Python is only the execution loader; this hook invalidates its
+# loaded-plugin cache when the marker changes (no management business here).
+# ---------------------------------------------------------------------------
+
+_runtime_gen_lock = threading.Lock()
+_runtime_reload_lock = threading.Lock()
+_runtime_last_generation: Optional[str] = None
+_runtime_gen_initialized = False
+
+
+def runtime_generation_path() -> Path:
+    """Return the Rust-owned plugin runtime generation marker path."""
+    from intellect_toolkit.intellect_constants import get_intellect_home
+
+    return get_intellect_home() / ".cache" / "plugin_admin_generation"
+
+
+def _read_runtime_generation() -> str:
+    try:
+        return runtime_generation_path().read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _collect_main_host_plugin_tools(main_module) -> Set[str]:
+    """Collect runtime tool names currently registered by plugins (best effort)."""
+    tools: Set[str] = set()
+    try:
+        manager = main_module.get_plugin_manager()
+        for row in manager.list_plugins() or []:
+            key = row.get("key") or row.get("name")
+            if not key:
+                continue
+            try:
+                detail = manager.get_plugin_detail(key)
+            except Exception:
+                continue
+            for tool_name in detail.get("provides_tools") or []:
+                if isinstance(tool_name, str):
+                    tools.add(tool_name)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("plugin_host: collect plugin tools failed: %s", exc)
+    return tools
+
+
+def mark_runtime_generation_baseline() -> None:
+    """Capture the current generation marker after startup plugin discovery.
+
+    Call this right after the process performed its initial
+    :func:`discover_plugins` so any later Rust-side mutation is detected on
+    the very next refresh check (even before the first tools/list call).
+    """
+    global _runtime_last_generation, _runtime_gen_initialized
+    with _runtime_gen_lock:
+        _runtime_last_generation = _read_runtime_generation()
+        _runtime_gen_initialized = True
+
+
+def ensure_runtime_fresh() -> bool:
+    """Refresh loaded plugins when the Rust-owned generation marker changed.
+
+    Returns ``True`` when a reload was performed. If the caller never called
+    :func:`mark_runtime_generation_baseline`, the first check records the
+    baseline (startup discovery already ran). The generation marker is only
+    committed after a successful reload so transient failures are retried on
+    subsequent checks.
+    """
+    global _runtime_last_generation, _runtime_gen_initialized
+    generation = _read_runtime_generation()
+    with _runtime_gen_lock:
+        if not _runtime_gen_initialized:
+            _runtime_last_generation = generation
+            _runtime_gen_initialized = True
+            return False
+        if generation == _runtime_last_generation:
+            return False
+    with _runtime_reload_lock:
+        with _runtime_gen_lock:
+            if generation == _runtime_last_generation:
+                return False
+        try:
+            main = _main_host_module()
+            before: Set[str] = set()
+            if main is not None:
+                before = _collect_main_host_plugin_tools(main)
+            discover_plugins(force=True)
+            if main is not None:
+                after = _collect_main_host_plugin_tools(main)
+                stale = before - after
+                if stale:
+                    try:
+                        from tools.registry import registry
+
+                        for tool_name in stale:
+                            registry.deregister(tool_name)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "plugin_host: deregister stale plugin tools failed: %s", exc
+                        )
+            with _runtime_gen_lock:
+                _runtime_last_generation = generation
+            logger.info(
+                "plugin runtime refreshed (generation=%s, plugin_tools_before=%d)",
+                generation,
+                len(before),
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "plugin_host: runtime refresh failed (will retry on next check): %s", exc
+            )
+            return False
+
+
+# ---------------------------------------------------------------------------
 # Stage B TK-04: 模块级生命周期入口（默认作用于最小宿主单例）
 # ---------------------------------------------------------------------------
 
