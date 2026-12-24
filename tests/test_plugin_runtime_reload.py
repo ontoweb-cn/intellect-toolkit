@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 
 from intellect_toolkit import plugin_host
@@ -10,6 +11,7 @@ from intellect_toolkit import plugin_host
 def _reset_runtime_state():
     plugin_host._runtime_gen_initialized = False
     plugin_host._runtime_last_generation = None
+    plugin_host._runtime_last_discovery_generation = None
 
 
 def test_runtime_generation_baseline_and_change(tmp_path, monkeypatch):
@@ -131,6 +133,90 @@ def test_runtime_refresh_deregisters_stale_tools_with_main_host(tmp_path, monkey
     gen.write_text("2", encoding="utf-8")
     assert plugin_host.ensure_runtime_fresh() is True
     assert deregistered == ["e2e_old_tool"]
+
+
+def test_runtime_status_snapshot_records_failed_and_redacts_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("INTELLECT_HOME", str(tmp_path))
+    gen = tmp_path / ".cache" / "plugin_admin_generation"
+    gen.parent.mkdir(parents=True, exist_ok=True)
+    gen.write_text("42", encoding="utf-8")
+    plugin_dir = tmp_path / "plugins" / "e2e-plugin-broken"
+    plugin_dir.mkdir(parents=True)
+
+    class FakeManager:
+        def list_plugins(self):
+            return [
+                {
+                    "key": "e2e-plugin-broken",
+                    "status": "failed",
+                    "error": f"RuntimeError: boom at {plugin_dir}/__init__.py token=sk-secret123",
+                    "source_path": str(plugin_dir),
+                },
+                {
+                    "key": "disk-cleanup",
+                    "status": "loaded",
+                    "error": None,
+                    "source_path": str(tmp_path / "bundled" / "disk-cleanup"),
+                },
+            ]
+
+    class FakeMain:
+        @staticmethod
+        def get_plugin_manager():
+            return FakeManager()
+
+    monkeypatch.setattr(plugin_host, "_main_host_module", lambda: FakeMain)
+    path = plugin_host.write_runtime_status_snapshot()
+    assert path == tmp_path / ".cache" / "plugin_runtime_status.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["schema"] == 1
+    assert payload["generation"] == "42"
+    broken = payload["plugins"]["e2e-plugin-broken"]
+    assert broken["status"] == "failed"
+    assert "boom at <plugin_root>/__init__.py" in broken["error"]
+    assert str(plugin_dir) not in broken["error"]
+    assert "sk-secret123" not in broken["error"]
+    assert "<plugin_root>" in broken["error"]
+    assert payload["plugins"]["disk-cleanup"] == {"status": "loaded", "error": None}
+    assert (
+        plugin_host.sanitize_plugin_error(
+            "OperationalError: postgres://app:topsecret@db.local:5432/intellect"
+        )
+        == "OperationalError: postgres://***@db.local:5432/intellect"
+    )
+
+
+def test_snapshot_uses_generation_captured_before_discovery(tmp_path, monkeypatch):
+    monkeypatch.setenv("INTELLECT_HOME", str(tmp_path))
+    _reset_runtime_state()
+    gen = tmp_path / ".cache" / "plugin_admin_generation"
+    gen.parent.mkdir(parents=True, exist_ok=True)
+    gen.write_text("1", encoding="utf-8")
+
+    class FakeManager:
+        def list_plugins(self):
+            return []
+
+    class FakeMain:
+        @staticmethod
+        def discover_plugins(force=False):
+            # Simulate Gateway bumping the marker while discovery is running.
+            gen.write_text("2", encoding="utf-8")
+            assert force is True
+
+        @staticmethod
+        def get_plugin_manager():
+            return FakeManager()
+
+    monkeypatch.setattr(plugin_host, "_main_host_module", lambda: FakeMain)
+    plugin_host.discover_plugins(force=True)
+    payload = json.loads(plugin_host.runtime_status_path().read_text(encoding="utf-8"))
+    assert payload["generation"] == "1"
+    assert plugin_host._runtime_last_discovery_generation == "1"
+
+    plugin_host.mark_runtime_generation_baseline()
+    assert plugin_host._runtime_last_generation == "1"
+    assert plugin_host.ensure_runtime_fresh() is True
 
 
 def test_mcp_server_rebuilds_index_on_generation_change(monkeypatch):

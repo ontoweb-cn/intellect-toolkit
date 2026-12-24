@@ -38,6 +38,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -240,6 +241,11 @@ def sanitize_plugin_error(message: Any, root: Optional[Path] = None, limit: int 
             msg = msg.replace(str(root), "<plugin_root>")
         except Exception:
             pass
+    msg = re.sub(
+        r"([A-Za-z][A-Za-z0-9+.\-]*://)([^/\s@]+)@",
+        r"\1***@",
+        msg,
+    )
     msg = re.sub(
         r"(?:\b(?:sk|ghp|gho|ghu|xoxb|xoxp)-[A-Za-z0-9_-]{6,}|Bearer\s+\S+|"
         r"(?:api[_-]?key|password|secret|token)\s*[=:]\s*\S+)",
@@ -1894,20 +1900,33 @@ def _main_host_module():
 
 def discover_plugins(force: bool = False) -> None:
     """发现并加载插件；主程序在线时委托给它。"""
+    global _runtime_last_discovery_generation
+    generation = _read_runtime_generation()
     main = _main_host_module()
     if main is not None:
         main.discover_plugins(force=force)
+        _runtime_last_discovery_generation = generation
+        write_runtime_status_snapshot(generation=generation)
         return
     get_plugin_host().discover_and_load(force=force)
+    _runtime_last_discovery_generation = generation
+    write_runtime_status_snapshot(generation=generation)
 
 
 def ensure_plugins_discovered(force: bool = False):
     """同 :func:`discover_plugins`，返回宿主对象（主程序返回 PluginManager）。"""
+    global _runtime_last_discovery_generation
+    generation = _read_runtime_generation()
     main = _main_host_module()
     if main is not None:
-        return main._ensure_plugins_discovered(force=force)
+        manager = main._ensure_plugins_discovered(force=force)
+        _runtime_last_discovery_generation = generation
+        write_runtime_status_snapshot(generation=generation)
+        return manager
     host = get_plugin_host()
     host.discover_and_load(force=force)
+    _runtime_last_discovery_generation = generation
+    write_runtime_status_snapshot(generation=generation)
     return host
 
 
@@ -1921,6 +1940,7 @@ def ensure_plugins_discovered(force: bool = False):
 _runtime_gen_lock = threading.Lock()
 _runtime_reload_lock = threading.Lock()
 _runtime_last_generation: Optional[str] = None
+_runtime_last_discovery_generation: Optional[str] = None
 _runtime_gen_initialized = False
 
 
@@ -1936,6 +1956,84 @@ def _read_runtime_generation() -> str:
         return runtime_generation_path().read_text(encoding="utf-8").strip()
     except Exception:
         return ""
+
+
+def runtime_status_path() -> Path:
+    """Return the loader-owned runtime plugin status snapshot path."""
+    from intellect_toolkit.intellect_constants import get_intellect_home
+
+    return get_intellect_home() / ".cache" / "plugin_runtime_status.json"
+
+
+def _collect_runtime_plugin_statuses() -> Dict[str, Dict[str, Any]]:
+    """Collect loader-observed plugin status/error rows (no management logic)."""
+    rows: Dict[str, Dict[str, Any]] = {}
+    main = _main_host_module()
+    if main is not None:
+        try:
+            manager = main.get_plugin_manager()
+            for row in manager.list_plugins() or []:
+                if not isinstance(row, dict):
+                    continue
+                key = row.get("key") or row.get("name")
+                if not key:
+                    continue
+                error = row.get("error")
+                source_path = row.get("source_path") or ""
+                root = Path(source_path) if source_path else None
+                rows[str(key)] = {
+                    "status": str(row.get("status") or ""),
+                    "error": (
+                        sanitize_plugin_error(error, root) if error else None
+                    ),
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("plugin_host: collect main host statuses failed: %s", exc)
+        return rows
+    host = get_plugin_host()
+    for key, loaded in (host.plugins or {}).items():
+        error = loaded.error
+        root_str = loaded.plugin_dir or loaded.manifest.path or loaded.root or ""
+        rows[str(key)] = {
+            "status": str(loaded.status or ""),
+            "error": (
+                sanitize_plugin_error(error, Path(root_str) if root_str else None)
+                if error
+                else None
+            ),
+        }
+    return rows
+
+
+def write_runtime_status_snapshot(generation: Optional[str] = None) -> Optional[Path]:
+    """Atomically publish runtime plugin status for Gateway's failed overlay.
+
+    Records the loader's observed status/error per plugin together with the
+    admin generation captured when discovery started (falls back to reading
+    the marker when called directly). Gateway only applies the snapshot when
+    the generation matches, so stale failures never override newer config.
+    """
+    try:
+        path = runtime_status_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        snapshot_generation = (
+            generation if generation is not None else _read_runtime_generation()
+        )
+        payload = {
+            "schema": 1,
+            "generation": snapshot_generation,
+            "updated_at": int(time.time()),
+            "plugins": _collect_runtime_plugin_statuses(),
+        }
+        tmp = path.with_name(f".plugin_runtime_status.{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+        )
+        os.replace(tmp, path)
+        return path
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("plugin_host: write runtime status snapshot failed: %s", exc)
+        return None
 
 
 def _collect_main_host_plugin_tools(main_module) -> Set[str]:
@@ -1968,7 +2066,10 @@ def mark_runtime_generation_baseline() -> None:
     """
     global _runtime_last_generation, _runtime_gen_initialized
     with _runtime_gen_lock:
-        _runtime_last_generation = _read_runtime_generation()
+        baseline = _runtime_last_discovery_generation
+        _runtime_last_generation = (
+            baseline if baseline is not None else _read_runtime_generation()
+        )
         _runtime_gen_initialized = True
 
 
