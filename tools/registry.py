@@ -633,6 +633,16 @@ class ToolRegistry:
                 "code": "SCOPE_CONTEXT_REQUIRED",
                 "tool": name,
             })
+        # Required-args gate: handlers historically raise bare KeyError on a
+        # missing key (args["agent_id"]), which surfaces to the model as the
+        # cryptic {"error": "'agent_id'"} and misleads diagnosis.  Return an
+        # explicit, actionable message naming the missing parameters instead.
+        missing = missing_required_args(entry.schema, args)
+        if missing:
+            return tool_error(
+                f"Missing required parameter(s) for tool '{name}': "
+                + ", ".join(missing)
+            )
         token = _current_tool_context.set(context)
         try:
             if entry.is_async:
@@ -826,3 +836,36 @@ def tool_result(data=None, **kwargs) -> str:
     if data is not None:
         return json.dumps(data, ensure_ascii=False)
     return json.dumps(kwargs, ensure_ascii=False)
+
+
+def missing_required_args(schema, args) -> list:
+    """Return schema-required parameter names absent from *args* (top level).
+
+    Handles both registered schema shapes: the full OpenAI function shape
+    (``{"parameters": {..., "required": [...]}}``) and the bare JSON-Schema
+    shape (``{"required": [...]}``) that a few tool files pass directly.
+    Only keys *absent* from args are flagged — explicit nulls stay the
+    handler's business.
+
+    Used by ``Registry.dispatch`` and the MCP tool server's call path so a
+    model omitting a required parameter gets an actionable error message
+    instead of the handler's bare ``KeyError`` string (e.g. the cryptic
+    ``{"error": "'agent_id'"}``).
+    """
+    if not isinstance(schema, dict):
+        return []
+    if not isinstance(args, dict):
+        args = {}
+    containers = []
+    params = schema.get("parameters")
+    if isinstance(params, dict):
+        containers.append(params)
+    containers.append(schema)
+    for container in containers:
+        required = container.get("required")
+        if isinstance(required, list):
+            return [
+                r for r in required
+                if isinstance(r, str) and r not in args
+            ]
+    return []

@@ -25,126 +25,174 @@ def _check_requirements() -> bool:
         return False
 
 
-# ── JSON Schemas（OpenAI tool 格式）───────────────────────────────────
+# ── JSON Schemas（OpenAI tool 格式：name/description/parameters 包装。
+# 不要注册裸 JSON Schema —— MCP 侧 inputSchema 取 schema["parameters"]，
+# 裸形状会让模型看到空参数定义，进而漏传必填参数）──────────────────────
 
 AGENTS_CREATE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "agent_id": {"type": "string", "description": "全局唯一ID，如 us_president_trump / mass_east_0042"},
-        "name": {"type": "string", "description": "显示名"},
-        "agent_type": {
-            "type": "string",
-            "enum": ["individual", "admin_organ", "political_party", "news_media", "mass"],
-            "description": "类型 code",
+    "name": "agents_create",
+    "description": "Create a general-purpose agent in the intellect registry.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "agent_id": {"type": "string", "description": "全局唯一ID，如 us_president_trump / mass_east_0042"},
+            "name": {"type": "string", "description": "显示名"},
+            "agent_type": {
+                "type": "string",
+                "enum": ["individual", "admin_organ", "political_party", "news_media", "mass"],
+                "description": "类型 code",
+            },
+            "bio": {"type": "string", "description": "简介（可选）"},
+            "avatar": {"type": "string", "description": "头像 URL（可选）"},
+            "attributes": {"type": "object", "description": "通用扩展属性（occupation/region 等）"},
+            "parent_agent_id": {"type": "string", "description": "简化1对1归属（可选）"},
         },
-        "bio": {"type": "string", "description": "简介（可选）"},
-        "avatar": {"type": "string", "description": "头像 URL（可选）"},
-        "attributes": {"type": "object", "description": "通用扩展属性（occupation/region 等）"},
-        "parent_agent_id": {"type": "string", "description": "简化1对1归属（可选）"},
+        "required": ["agent_id", "name", "agent_type"],
     },
-    "required": ["agent_id", "name", "agent_type"],
 }
 
 AGENTS_GET_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "agent_id": {"type": "string", "description": "全局唯一ID"},
+    "name": "agents_get",
+    "description": "Get a single agent by agent_id.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "agent_id": {"type": "string", "description": "全局唯一ID"},
+        },
+        "required": ["agent_id"],
     },
-    "required": ["agent_id"],
 }
 
 AGENTS_LIST_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "agent_type": {"type": "string", "description": "按类型过滤"},
-        "status": {"type": "string", "enum": ["active", "inactive", "archived"]},
-        "parent_agent_id": {"type": "string"},
-        "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000},
-        "offset": {"type": "integer", "default": 0, "minimum": 0},
+    "name": "agents_list",
+    "description": "List agents with optional filters (type/status/parent).",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "agent_type": {"type": "string", "description": "按类型过滤"},
+            "status": {"type": "string", "enum": ["active", "inactive", "archived"]},
+            "parent_agent_id": {"type": "string"},
+            "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 1000},
+            "offset": {"type": "integer", "default": 0, "minimum": 0},
+        },
+        "required": [],
     },
 }
 
 AGENTS_UPDATE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "agent_id": {"type": "string"},
-        "name": {"type": "string"},
-        "bio": {"type": "string", "description": "传空字符串 '' 清空为 NULL"},
-        "avatar": {"type": "string", "description": "传空字符串 '' 清空为 NULL"},
-        "attributes": {"type": "object"},
-        "parent_agent_id": {"type": "string", "description": "传空字符串 '' 清空为 NULL"},
-        "status": {"type": "string", "enum": ["active", "inactive", "archived"]},
+    "name": "agents_update",
+    "description": "Update agent fields (only non-null fields are updated).",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "agent_id": {"type": "string"},
+            "name": {"type": "string"},
+            "bio": {"type": "string", "description": "传空字符串 '' 清空为 NULL"},
+            "avatar": {"type": "string", "description": "传空字符串 '' 清空为 NULL"},
+            "attributes": {"type": "object"},
+            "parent_agent_id": {"type": "string", "description": "传空字符串 '' 清空为 NULL"},
+            "status": {"type": "string", "enum": ["active", "inactive", "archived"]},
+        },
+        "required": ["agent_id"],
     },
-    "required": ["agent_id"],
 }
 
 AGENTS_DELETE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "agent_id": {"type": "string"},
-        "hard": {"type": "boolean", "default": False, "description": "true=硬删除, false=软删除"},
+    "name": "agents_delete",
+    "description": "Delete an agent (soft-delete by default, hard=true to remove).",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "agent_id": {"type": "string"},
+            "hard": {"type": "boolean", "default": False, "description": "true=硬删除, false=软删除"},
+        },
+        "required": ["agent_id"],
     },
-    "required": ["agent_id"],
 }
 
 AGENTS_CREATE_RELATION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "source_agent_id": {"type": "string"},
-        "target_agent_id": {"type": "string"},
-        "relation_type": {
-            "type": "string",
-            "enum": ["employed_by", "spokesperson_of", "member_of", "subsidiary_of", "belongs_to"],
+    "name": "agents_create_relation",
+    "description": "Create an organizational relation between two agents.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "source_agent_id": {"type": "string"},
+            "target_agent_id": {"type": "string"},
+            "relation_type": {
+                "type": "string",
+                "enum": ["employed_by", "spokesperson_of", "member_of", "subsidiary_of", "belongs_to"],
+            },
+            "valid_from": {"type": "string", "description": "YYYY-MM-DD"},
+            "valid_to": {"type": "string", "description": "YYYY-MM-DD"},
+            "attributes": {"type": "object", "description": "如 {title:'资深记者'}"},
         },
-        "valid_from": {"type": "string", "description": "YYYY-MM-DD"},
-        "valid_to": {"type": "string", "description": "YYYY-MM-DD"},
-        "attributes": {"type": "object", "description": "如 {title:'资深记者'}"},
+        "required": ["source_agent_id", "target_agent_id", "relation_type"],
     },
-    "required": ["source_agent_id", "target_agent_id", "relation_type"],
 }
 
 AGENTS_GET_RELATIONS_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "agent_id": {"type": "string"},
-        "direction": {"type": "string", "enum": ["outgoing", "incoming", "both"], "default": "both"},
-        "relation_type": {"type": "string"},
+    "name": "agents_get_relations",
+    "description": "Query relations of an agent (outgoing/incoming/both).",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "agent_id": {"type": "string"},
+            "direction": {"type": "string", "enum": ["outgoing", "incoming", "both"], "default": "both"},
+            "relation_type": {"type": "string"},
+        },
+        "required": ["agent_id"],
     },
-    "required": ["agent_id"],
 }
 
 AGENTS_GET_RELATION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "relation_id": {"type": "integer"},
+    "name": "agents_get_relation",
+    "description": "Get a single relation by relation_id.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "relation_id": {"type": "integer"},
+        },
+        "required": ["relation_id"],
     },
-    "required": ["relation_id"],
 }
 
 AGENTS_UPDATE_RELATION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "relation_id": {"type": "integer"},
-        "valid_from": {"type": "string", "description": "YYYY-MM-DD; empty string clears to NULL"},
-        "valid_to": {"type": "string", "description": "YYYY-MM-DD; empty string clears to NULL"},
-        "attributes": {"type": "object"},
+    "name": "agents_update_relation",
+    "description": "Update a relation's valid_from/valid_to/attributes.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "relation_id": {"type": "integer"},
+            "valid_from": {"type": "string", "description": "YYYY-MM-DD; empty string clears to NULL"},
+            "valid_to": {"type": "string", "description": "YYYY-MM-DD; empty string clears to NULL"},
+            "attributes": {"type": "object"},
+        },
+        "required": ["relation_id"],
     },
-    "required": ["relation_id"],
 }
 
 AGENTS_DELETE_RELATION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "relation_id": {"type": "integer"},
+    "name": "agents_delete_relation",
+    "description": "Delete a relation by relation_id.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "relation_id": {"type": "integer"},
+        },
+        "required": ["relation_id"],
     },
-    "required": ["relation_id"],
 }
 
 AGENTS_LIST_TYPES_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "parent_type_code": {"type": "string"},
-        "active_only": {"type": "boolean", "default": True},
+    "name": "agents_list_types",
+    "description": "List agent type dictionary (5 built-in types, extensible).",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "parent_type_code": {"type": "string"},
+            "active_only": {"type": "boolean", "default": True},
+        },
+        "required": [],
     },
 }
 

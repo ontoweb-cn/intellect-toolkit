@@ -214,6 +214,10 @@ class MCPToolServer:
                 "handler": entry.handler,
                 "is_async": entry.is_async,
                 "requires_scope": list(entry.requires_scope),
+                # Raw registered schema (may be full OpenAI function shape or
+                # bare JSON-Schema shape) — used by the required-args gate in
+                # the call path below, which mirrors registry.dispatch.
+                "schema": entry.schema,
             }
 
         # Stage A: expose metadata/auto_load host helpers over MCP without
@@ -701,6 +705,7 @@ class MCPToolServer:
             task_id = context.get("task_id") if isinstance(context, dict) else None
             from tools.registry import (
                 ToolCallContext,
+                missing_required_args,
                 reset_current_tool_call_context,
                 set_current_tool_call_context,
             )
@@ -714,6 +719,21 @@ class MCPToolServer:
                         "error": "SCOPE_CONTEXT_REQUIRED",
                         "code": "SCOPE_CONTEXT_REQUIRED",
                         "tool": name,
+                    })}],
+                    "isError": True,
+                }
+            # Required-args gate (same contract as registry.dispatch): this
+            # path bypasses dispatch(), so without it a handler's bare
+            # KeyError would surface to the model as the cryptic
+            # {"error": "'agent_id'"} instead of naming the missing params.
+            missing = missing_required_args(tool.get("schema"), arguments)
+            if missing:
+                return {
+                    "content": [{"type": "text", "text": json.dumps({
+                        "error": (
+                            f"Missing required parameter(s) for tool '{name}': "
+                            + ", ".join(missing)
+                        ),
                     })}],
                     "isError": True,
                 }
